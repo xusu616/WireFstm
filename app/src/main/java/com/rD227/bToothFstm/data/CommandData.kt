@@ -32,6 +32,7 @@ data class CommandScreenActions(
     val onUpdateCommand: (Int, QuickCommand) -> Unit,
     val onDeleteCommand: (Int) -> Unit,
     val onChecksumChange: (Boolean) -> Unit = {},
-    val onAutoChecksumChange: (Boolean) -> Unit = onChecksumChange
+    val onAutoChecksumChange: (Boolean) -> Unit = onChecksumChange,
+    val onHelloSend: (LineEnding) -> Unit = {}
 )
 

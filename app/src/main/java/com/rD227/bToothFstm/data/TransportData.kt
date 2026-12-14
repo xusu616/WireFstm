@@ -39,7 +39,8 @@ enum class TransportErrorKind {
 
 data class TransportError(
     val kind: TransportErrorKind,
-    val message: String
+    val message: String,
+    val cause: Throwable? = null
 )
 
 data class ConnectionUiState(
@@ -62,7 +63,7 @@ sealed class UuidUpdateResult {
     data class Invalid(val field: UuidField, val value: String) : UuidUpdateResult()
 }
 
-enum class LogDirection { SENT, RECEIVED }
+enum class LogDirection { REQUEST, SENT, RECEIVED, EVENT }
 
 data class LogEntry(
     val id: Long,
@@ -70,7 +71,10 @@ data class LogEntry(
     val direction: LogDirection,
     val text: String,
     val type: ConnectionType,
-    val address: String
+    val address: String,
+    val byteCount: Int? = null,
+    val hex: String? = null,
+    val requestId: Long? = null
 )
 
 enum class SendFailureReason {
@@ -104,6 +108,17 @@ data class PendingSend(
     val address: String,
     val onComplete: (SendResult) -> Unit
 )
+
+enum class LineEnding(val suffix: String, val label: String) {
+    NONE("", "无换行"), LF("\n", "LF"), CRLF("\r\n", "CRLF")
+}
+
+fun plainTextPayload(text: String, lineEnding: LineEnding): ByteArray =
+    (text + lineEnding.suffix).toByteArray(Charsets.UTF_8)
+
+fun ByteArray.toHex(): String = joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+
+typealias TransportLogSink = (LogDirection, String, ConnectionType, String, ByteArray?, Long?) -> Unit
 
 fun frameCommand(
     text: String,

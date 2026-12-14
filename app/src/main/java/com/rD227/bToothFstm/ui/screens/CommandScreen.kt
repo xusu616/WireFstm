@@ -56,6 +56,7 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -95,6 +96,7 @@ import com.rD227.bToothFstm.data.ConnectionType
 import com.rD227.bToothFstm.data.ConnectionUiState
 import com.rD227.bToothFstm.data.LogData
 import com.rD227.bToothFstm.data.LogFilter
+import com.rD227.bToothFstm.data.LineEnding
 import com.rD227.bToothFstm.data.QuickCommand
 import com.rD227.bToothFstm.data.ScanData.BleDevice
 import com.rD227.bToothFstm.data.SendFailureReason
@@ -193,7 +195,8 @@ fun CommandScreen(
             onUuidChange = scanViewModel::updateTransportConfig,
             onAddCommand = commandViewModel::addQuickCommand,
             onUpdateCommand = commandViewModel::updateQuickCommand,
-            onDeleteCommand = commandViewModel::deleteQuickCommand
+            onDeleteCommand = commandViewModel::deleteQuickCommand,
+            onHelloSend = { scanViewModel.sendPlainText("hello", it) }
         ),
         onOpenSettings = onOpenSettings,
         modifier = modifier,
@@ -296,6 +299,10 @@ fun CommandScreenContent(
                 onValueChange = actions.onCustomInputChange,
                 onSend = { actions.onCustomSend(state.customInput) }
             )
+            HelloEchoTest(
+                connected = state.connectionState.phase == ConnectionPhase.CONNECTED,
+                onSend = actions.onHelloSend
+            )
             Text(
                 stringResource(R.string.quicklyLog),
                 style = MaterialTheme.typography.titleSmall,
@@ -368,6 +375,23 @@ fun CommandScreenContent(
                 )
             }
         }
+    }
+}
+
+@Composable
+internal fun HelloEchoTest(connected: Boolean, onSend: (LineEnding) -> Unit) {
+    var ending by rememberSaveable { mutableStateOf(LineEnding.NONE) }
+    Column {
+        Text("纯文本回显测试", style = MaterialTheme.typography.titleSmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            LineEnding.entries.forEach { value ->
+                FilterChip(selected = ending == value, onClick = { ending = value },
+                    label = { Text(value.label) })
+            }
+            Button(enabled = connected, onClick = { onSend(ending) }) { Text("hello") }
+        }
+        Text("UTF-8 · 单次发送 · 无校验 · 无轮询/循环；无换行时等待约 200ms 回显",
+            style = MaterialTheme.typography.bodySmall)
     }
 }
 

@@ -19,6 +19,12 @@ plugins {
     id 'org.jetbrains.kotlin.plugin.compose'
 }
 
+def releaseSigningProperties = new Properties()
+def releaseSigningFile = rootProject.file('keystore.properties')
+if (releaseSigningFile.isFile()) {
+    releaseSigningFile.withInputStream { releaseSigningProperties.load(it) }
+}
+
 android {
     namespace "com.rD227.bToothFstm"
     compileSdkVersion 36
@@ -33,6 +39,12 @@ android {
     }
 
     signingConfigs {
+        release {
+            storeFile releaseSigningProperties.getProperty('storeFile')?.with { rootProject.file(it) }
+            storePassword releaseSigningProperties.getProperty('storePassword')
+            keyAlias releaseSigningProperties.getProperty('keyAlias')
+            keyPassword releaseSigningProperties.getProperty('keyPassword')
+        }
         // We use a bundled debug keystore, to allow debug builds from CI to be upgradable
         debug {
             storeFile rootProject.file('debug.keystore')
@@ -48,6 +60,7 @@ android {
         }
 
         release {
+            signingConfig signingConfigs.release
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }

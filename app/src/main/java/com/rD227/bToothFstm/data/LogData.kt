@@ -25,9 +25,11 @@ object LogData {
         direction: LogDirection,
         text: String,
         type: ConnectionType,
-        address: String
+        address: String,
+        bytes: ByteArray? = null,
+        requestId: Long? = null
     ) {
-        if (text.isEmpty()) return
+        if (text.isEmpty() && bytes?.isNotEmpty() != true) return
         _logs.add(
             LogEntry(
                 id = nextLogId.incrementAndGet(),
@@ -35,10 +37,16 @@ object LogData {
                 direction = direction,
                 text = text,
                 type = type,
-                address = address
+                address = address,
+                byteCount = bytes?.size,
+                hex = bytes?.toHex(),
+                requestId = requestId
             )
         )
         while (_logs.size > MAX_LOG_ENTRIES) _logs.removeAt(0)
+        val entry = _logs.last()
+        android.util.Log.d("BluetoothTransport", "${entry.direction} ${entry.type} ${entry.address}" +
+            " request=${entry.requestId} bytes=${entry.byteCount} HEX=${entry.hex} TEXT=${entry.text}")
     }
 
     fun clearLogs() {

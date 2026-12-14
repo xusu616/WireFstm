@@ -33,11 +33,15 @@ import com.rD227.bToothFstm.data.TransportError
 import com.rD227.bToothFstm.data.TransportErrorKind
 import com.rD227.bToothFstm.util.BleConnectionManager
 import com.rD227.bToothFstm.util.ClassicConnectionManager
+import com.rD227.bToothFstm.util.AndroidRfcommConnection
+import com.rD227.bToothFstm.util.RfcommConnection
 import com.rD227.bToothFstm.data.LogData
 import com.rD227.bToothFstm.data.PendingSend
 import com.rD227.bToothFstm.data.UuidField
 import com.rD227.bToothFstm.data.UuidUpdateResult
 import com.rD227.bToothFstm.data.frameCommand
+import com.rD227.bToothFstm.data.LineEnding
+import com.rD227.bToothFstm.data.plainTextPayload
 import com.rD227.bToothFstm.data.resolveDeviceType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,7 +51,12 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
 @SuppressLint("MissingPermission")
-class ScanViewModel(application: Application) : AndroidViewModel(application) {
+class ScanViewModel @JvmOverloads constructor(
+    application: Application,
+    classicSocketFactory: (BluetoothDevice, UUID) -> RfcommConnection = { device, uuid ->
+        AndroidRfcommConnection(device.createRfcommSocketToServiceRecord(uuid))
+    }
+) : AndroidViewModel(application) {
     private val tag = ScanViewModel::class.java.simpleName
     private val app = getApplication<Application>()
     private val bluetoothAdapter: BluetoothAdapter? =
@@ -145,6 +154,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         onLog = LogData::appendLog,
         isPending = { requestId -> pendingSends.containsKey(requestId) },
         onFailed = ::failConnection,
+        socketFactory = classicSocketFactory,
     )
 
     init {
@@ -392,6 +402,16 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         appendCrlf: Boolean = true,
         hexMode: Boolean = false,
         onComplete: (SendResult) -> Unit = {}
+    ): Long = sendPayload(text, frameCommand(text, addChecksum, appendCrlf, hexMode), onComplete)
+
+    /** One-shot echo test: deliberately bypasses HEX/checksum/business framing settings. */
+    fun sendPlainText(text: String, lineEnding: LineEnding, onComplete: (SendResult) -> Unit = {}): Long =
+        sendPayload(text, plainTextPayload(text, lineEnding), onComplete)
+
+    private fun sendPayload(
+        text: String,
+        payload: ByteArray,
+        onComplete: (SendResult) -> Unit
     ): Long {
         val requestId = nextSendId.incrementAndGet()
         if (text.isBlank()) {
@@ -402,7 +422,6 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
             return requestId
         }
 
-        val payload = frameCommand(text, addChecksum, appendCrlf, hexMode)
         if (payload.size > MAX_COMMAND_PAYLOAD_BYTES) {
             dispatchImmediateResult(
                 SendResult.Failed(
@@ -417,6 +436,10 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch(Dispatchers.Main.immediate) {
             val current = connectionState
+            if (current.type != null && current.address != null) {
+                LogData.appendLog(LogDirection.REQUEST, payload.toString(Charsets.UTF_8),
+                    current.type, current.address, payload, requestId)
+            }
             if (current.phase != ConnectionPhase.CONNECTED || current.address == null || current.type == null) {
                 dispatchImmediateResult(
                     SendResult.Failed(
@@ -582,6 +605,12 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         if (generation != connectionGeneration) return
         val address = connectionState.address
         val type = connectionState.type
+        Log.e(tag, "${type} $address session=$generation ${error.kind}: ${error.message}", error.cause)
+        if (address != null && type != null) {
+            LogData.appendLog(LogDirection.EVENT,
+                "ERROR session=$generation ${error.kind}: ${error.message}" +
+                    (error.cause?.let { "\n${it.stackTraceToString()}" } ?: ""), type, address)
+        }
         val bleTail = if (type == ConnectionType.BLE) bleManager.takeTail() else ""
         val classicTail = if (type == ConnectionType.CLASSIC) classicManager.takeTail() else ""
         if (address != null) {
@@ -626,6 +655,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun completeSend(pending: PendingSend, result: SendResult) {
         if (pendingSends.remove(pending.requestId) == null) return
+        logSendFailure(result)
         lastSendResult = result
         runCatching { pending.onComplete(result) }
     }
@@ -637,8 +667,19 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun dispatchImmediateResult(result: SendResult, callback: (SendResult) -> Unit) {
         viewModelScope.launch(Dispatchers.Main.immediate) {
+            logSendFailure(result)
             lastSendResult = result
             runCatching { callback(result) }
+        }
+    }
+
+    private fun logSendFailure(result: SendResult) {
+        if (result !is SendResult.Failed) return
+        val state = connectionState
+        val message = "SEND_REJECTED request=${result.requestId} ${result.reason}: ${result.message}"
+        Log.w(tag, message)
+        if (state.type != null && state.address != null) {
+            LogData.appendLog(LogDirection.EVENT, message, state.type, state.address, requestId = result.requestId)
         }
     }
 

@@ -1,0 +1,312 @@
+package com.rD227.bToothFstm.util
+
+import android.app.Application
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.content.Context
+import android.os.Looper
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.lifecycle.ViewModelStore
+import androidx.test.core.app.ApplicationProvider
+import com.rD227.bToothFstm.data.AppSettingsManager
+import com.rD227.bToothFstm.data.ConnectionPhase
+import com.rD227.bToothFstm.data.ConnectionType
+import com.rD227.bToothFstm.data.LineEnding
+import com.rD227.bToothFstm.data.LogData
+import com.rD227.bToothFstm.data.LogDirection
+import com.rD227.bToothFstm.data.ScanData.BleDevice
+import com.rD227.bToothFstm.data.SendResult
+import com.rD227.bToothFstm.data.TransportErrorKind
+import com.rD227.bToothFstm.ui.screens.HelloEchoTest
+import com.rD227.bToothFstm.ui.screens.LogCRLFDisplay
+import com.rD227.bToothFstm.ui.screens.LogScreen
+import com.rD227.bToothFstm.ui.screens.formatLogEntry
+import com.rD227.bToothFstm.viewmodel.ScanViewModel
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.LooperMode
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.ArrayDeque
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+
+/** Software-only transport tests: no radio, device installation or STM32 is involved. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [33])
+@LooperMode(LooperMode.Mode.PAUSED)
+class BluetoothEchoTest {
+    private val fixture = EchoFixture()
+
+    @After
+    fun tearDown() = fixture.close()
+
+    @Test
+    fun connected_isPublishedOnlyAfterConnectAndBothStreamsAreReady() {
+        val socket = TestRfcommConnection(connectGate = CountDownLatch(1))
+        fixture.connect(socket)
+        await { fixture.vm.connectionState.phase == ConnectionPhase.CONNECTING }
+        assertFalse(socket.connected)
+        socket.connectGate.countDown()
+        fixture.awaitConnected()
+        assertTrue(socket.connected)
+        assertEquals(1, socket.inputLookups)
+        assertEquals(1, socket.outputLookups)
+        assertEquals(UUID.fromString("00001101-0000-1000-8000-00805f9b34fb"), fixture.requestedUuids.single())
+    }
+
+    @Test
+    fun missingInputStream_doesNotPublishConnectedAndPreservesException() {
+        val failure = IOException("test stream acquisition failure")
+        fixture.connect(TestRfcommConnection(inputFailure = failure))
+        await { fixture.vm.connectionState.phase == ConnectionPhase.ERROR }
+        assertSame(failure, fixture.vm.connectionState.error?.cause)
+        assertFalse(LogData.logs.any { it.text.startsWith("CONNECT_OK") })
+        assertTrue(LogData.logs.any { it.text.contains("java.io.IOException: test stream acquisition failure") })
+    }
+
+    @Test
+    fun blockingRead_doesNotBlockWriteAndLocalWriteIsNotAReply() {
+        val socket = TestRfcommConnection()
+        fixture.connect(socket)
+        fixture.awaitConnected()
+        await { socket.readStarted.count == 0L }
+        assertEquals(0, socket.writtenBytes().size) // No automatic READ/STATUS/startup handshake.
+        fixture.vm.sendPlainText("hello", LineEnding.NONE)
+        await { fixture.vm.lastSendResult is SendResult.Sent }
+        assertArrayEquals("hello".toByteArray(), socket.writtenBytes())
+        assertEquals(1, socket.inputLookups)
+        assertEquals(1, socket.outputLookups)
+        assertFalse(LogData.logs.any { it.direction == LogDirection.RECEIVED })
+        socket.receive("[STM32] hello\r\n".toByteArray())
+        await { LogData.logs.any { it.direction == LogDirection.RECEIVED } }
+        val rx = LogData.logs.single { it.direction == LogDirection.RECEIVED }
+        assertEquals("[STM32] hello\r\n", rx.text)
+        assertEquals(15, rx.byteCount)
+        assertEquals("5B 53 54 4D 33 32 5D 20 68 65 6C 6C 6F 0D 0A", rx.hex)
+    }
+
+    @Test
+    fun splitAndCoalescedReads_preserveEveryByteAndDoNotRequireJson() {
+        val socket = TestRfcommConnection()
+        fixture.connect(socket)
+        fixture.awaitConnected()
+        val chunks = listOf("[STM".toByteArray(), "32] hello\r\n[STM32] READ\r\n".toByteArray(),
+            byteArrayOf(0xE4.toByte()), byteArrayOf(0xB8.toByte(), 0xAD.toByte(), 0xFF.toByte(), 0))
+        chunks.forEach(socket::receive)
+        await { LogData.logs.count { it.direction == LogDirection.RECEIVED } == chunks.size }
+        val rx = LogData.logs.filter { it.direction == LogDirection.RECEIVED }
+        assertEquals("[STM32] hello\r\n[STM32] READ\r\n中\uFFFD\u0000", rx.joinToString("") { it.text })
+        assertEquals("", rx[2].text)
+        assertEquals("E4", rx[2].hex)
+        assertEquals("B8 AD FF 00", rx[3].hex)
+        assertTrue(formatLogEntry(rx[3], LogCRLFDisplay.CLEAN, hexMode = true).contains("HEX=B8 AD FF 00"))
+    }
+
+    @Test
+    fun eof_disconnectsAndReconnectCreatesFreshReaderAndWriter() {
+        val first = TestRfcommConnection()
+        fixture.connect(first)
+        fixture.awaitConnected()
+        first.receive(byteArrayOf()) // EOF in the fake stream.
+        await { fixture.vm.connectionState.phase == ConnectionPhase.ERROR }
+        assertEquals(TransportErrorKind.REMOTE_DISCONNECTED, fixture.vm.connectionState.error?.kind)
+        assertTrue(first.closed)
+        val second = TestRfcommConnection()
+        fixture.connect(second)
+        fixture.awaitConnected()
+        fixture.vm.sendPlainText("STATUS", LineEnding.CRLF)
+        await { fixture.vm.lastSendResult is SendResult.Sent }
+        assertArrayEquals("STATUS\r\n".toByteArray(), second.writtenBytes())
+        assertEquals(0, first.writtenBytes().size)
+        second.receive("[STM32] STATUS\r\n".toByteArray())
+        await { LogData.logs.any { it.direction == LogDirection.RECEIVED && it.text == "[STM32] STATUS\r\n" } }
+    }
+
+    @Test
+    fun flushFailure_isNotLoggedAsSuccessfulSendAndRetainsStackTrace() {
+        val failure = IOException("test flush failure")
+        fixture.connect(TestRfcommConnection(flushFailure = failure))
+        fixture.awaitConnected()
+        fixture.vm.sendPlainText("hello", LineEnding.LF)
+        await { fixture.vm.connectionState.phase == ConnectionPhase.ERROR }
+        assertSame(failure, fixture.vm.connectionState.error?.cause)
+        assertTrue(fixture.vm.lastSendResult is SendResult.Failed)
+        assertFalse(LogData.logs.any { it.direction == LogDirection.SENT })
+        assertTrue(LogData.logs.any { it.text.contains("java.io.IOException: test flush failure") })
+    }
+
+    @Test
+    fun disconnectWhileConnectIsBlocked_doesNotLaterResurrectConnection() {
+        val socket = TestRfcommConnection(connectGate = CountDownLatch(1))
+        fixture.connect(socket)
+        await { socket.connectStarted.count == 0L }
+        fixture.vm.disconnectDevice()
+        socket.connectGate.countDown()
+        await { socket.closed }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(ConnectionPhase.DISCONNECTED, fixture.vm.connectionState.phase)
+        assertFalse(LogData.logs.any { it.text.startsWith("CONNECT_OK") })
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [33])
+@LooperMode(LooperMode.Mode.PAUSED)
+class HelloButtonTest {
+    @get:Rule val compose = createComposeRule()
+    private val fixture = EchoFixture()
+
+    @After
+    fun tearDown() = fixture.close()
+
+    @Test
+    fun helloButton_reachesRealViewModelWriterReaderAndLogUi() {
+        // Even persisted HEX/checksum/CRLF settings must not change this dedicated test.
+        AppSettingsManager(fixture.app).apply {
+            updateHexMode(true)
+            updateAutoChecksum(true)
+            updateAppendCrlf(true)
+        }
+        val socket = TestRfcommConnection()
+        fixture.connect(socket)
+        fixture.awaitConnected()
+        val showLogs = androidx.compose.runtime.mutableStateOf(false)
+        compose.setContent {
+            if (showLogs.value) {
+                LogScreen()
+            } else {
+                HelloEchoTest(connected = true) { fixture.vm.sendPlainText("hello", it) }
+            }
+        }
+        compose.onNodeWithText("hello", useUnmergedTree = true).performClick()
+        await { fixture.vm.lastSendResult is SendResult.Sent }
+        assertArrayEquals("hello".toByteArray(), socket.writtenBytes())
+        // Remove the control page before receiving: the ViewModel must own the reader.
+        compose.runOnIdle { showLogs.value = true }
+        socket.receive("[STM32] hello\r\n".toByteArray())
+        await { LogData.logs.any { it.direction == LogDirection.RECEIVED } }
+        compose.onNodeWithText("[STM32] hello\\r\\n", substring = true).assertExists()
+        println("SOFTWARE SIMULATION ONLY — fake socket; no STM32/radio verification")
+        println("BUTTON hello (NONE) -> ScanViewModel.sendPlainText -> ClassicConnectionManager -> OutputStream.write/flush")
+        LogData.logs.forEach { entry ->
+            println("${entry.direction} ${entry.type} ${entry.address} ${formatLogEntry(entry, LogCRLFDisplay.ESCAPED)}")
+        }
+        println("UI verified after leaving the control page: raw [STM32] hello\\r\\n is present in LogScreen")
+    }
+}
+
+private class EchoFixture : AutoCloseable {
+    val app: Application = ApplicationProvider.getApplicationContext()
+    private val sockets = ArrayDeque<TestRfcommConnection>()
+    val requestedUuids = mutableListOf<UUID>()
+    private val store = ViewModelStore()
+    val vm: ScanViewModel
+
+    init {
+        app.getSharedPreferences("transport_config", Context.MODE_PRIVATE).edit().clear().commit()
+        LogData.clearLogs()
+        val adapter = (app.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
+        @Suppress("DEPRECATION")
+        adapter.enable()
+        val device = adapter.getRemoteDevice(ADDRESS)
+        shadowOf(device).setBondState(BluetoothDevice.BOND_BONDED)
+        vm = ScanViewModel(app) { target, uuid ->
+            check(target.address == ADDRESS)
+            synchronized(sockets) { requestedUuids.add(uuid); sockets.removeFirst() }
+        }
+        store.put("echo-test", vm)
+        vm.onPermissionResult(true)
+    }
+
+    fun connect(socket: TestRfcommConnection) {
+        synchronized(sockets) { sockets.addLast(socket) }
+        vm.connectDevice(BleDevice("software echo", ADDRESS, -40, deviceType = ConnectionType.CLASSIC))
+    }
+
+    fun awaitConnected() = await { vm.connectionState.phase == ConnectionPhase.CONNECTED }
+
+    override fun close() {
+        store.clear()
+        shadowOf(Looper.getMainLooper()).idle()
+        LogData.clearLogs()
+    }
+}
+
+private class TestRfcommConnection(
+    val connectGate: CountDownLatch = CountDownLatch(0),
+    private val inputFailure: IOException? = null,
+    private val flushFailure: IOException? = null
+) : RfcommConnection {
+    override val address = ADDRESS
+    val connectStarted = CountDownLatch(1)
+    val readStarted = CountDownLatch(1)
+    @Volatile var connected = false
+    @Volatile var closed = false
+    var inputLookups = 0
+    var outputLookups = 0
+    private val reads = LinkedBlockingQueue<ByteArray>()
+    private val written = ByteArrayOutputStream()
+    private val inputStream = object : InputStream() {
+        override fun available() = 0 // A blocked reader must never rely on available().
+        override fun read(): Int = error("Production should use buffered read")
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            readStarted.countDown()
+            val bytes = reads.take()
+            if (bytes.isEmpty()) return -1
+            check(bytes.size <= length)
+            bytes.copyInto(buffer, offset)
+            return bytes.size
+        }
+    }
+    private val outputStream = object : OutputStream() {
+        override fun write(value: Int) = synchronized(written) { written.write(value) }
+        override fun write(bytes: ByteArray, offset: Int, length: Int) = synchronized(written) {
+            check(connected && !closed)
+            written.write(bytes, offset, length)
+        }
+        override fun flush() { flushFailure?.let { throw it } }
+    }
+    override val input: InputStream get() {
+        inputLookups++
+        inputFailure?.let { throw it }
+        return inputStream
+    }
+    override val output: OutputStream get() { outputLookups++; return outputStream }
+    override fun connect() {
+        connectStarted.countDown()
+        connectGate.await()
+        if (closed) throw IOException("Fake socket was closed during connect")
+        connected = true
+    }
+    fun receive(bytes: ByteArray) { reads.put(bytes) }
+    fun writtenBytes(): ByteArray = synchronized(written) { written.toByteArray() }
+    override fun close() {
+        closed = true
+        connectGate.countDown()
+        reads.offer(byteArrayOf())
+    }
+}
+
+private fun await(condition: () -> Boolean) {
+    val deadline = System.nanoTime() + 5_000_000_000L
+    while (System.nanoTime() < deadline) {
+        shadowOf(Looper.getMainLooper()).idle()
+        if (condition()) return
+        Thread.sleep(5)
+    }
+    fail("Timed out waiting for the software Bluetooth lifecycle")
+}
+
+private const val ADDRESS = "12:34:56:78:9A:BC"
