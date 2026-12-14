@@ -3,7 +3,6 @@ package com.rD227.bToothFstm.util
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothSocket
 import com.rD227.bToothFstm.data.ConnectionPhase
 import com.rD227.bToothFstm.data.ConnectionType
 import com.rD227.bToothFstm.data.ConnectionUiState
@@ -13,6 +12,7 @@ import com.rD227.bToothFstm.data.SendFailureReason
 import com.rD227.bToothFstm.data.SendResult
 import com.rD227.bToothFstm.data.TransportError
 import com.rD227.bToothFstm.data.TransportErrorKind
+import com.rD227.bToothFstm.data.TransportLogSink
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +22,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.UUID
 
 /**
@@ -37,14 +39,17 @@ class ClassicConnectionManager(
     private val onState: (ConnectionUiState) -> Unit,
     private val onConnected: (String) -> Unit,
     private val onSendComplete: (PendingSend, SendResult) -> Unit,
-    private val onLog: (LogDirection, String, ConnectionType, String) -> Unit,
+    private val onLog: TransportLogSink,
     private val isPending: (Long) -> Boolean,
     private val onFailed: (Long, TransportError) -> Unit,
+    private val socketFactory: (BluetoothDevice, UUID) -> RfcommConnection = { device, uuid ->
+        AndroidRfcommConnection(device.createRfcommSocketToServiceRecord(uuid))
+    },
 ) {
     @Volatile
     private var activeGeneration = 0L
 
-    private var classicSocket: BluetoothSocket? = null
+    private var classicSocket: RfcommConnection? = null
     private var classicSendChannel: Channel<PendingSend>? = null
     private var classicConnectJob: Job? = null
     private var classicWriterJob: Job? = null
@@ -55,22 +60,24 @@ class ClassicConnectionManager(
 
     fun connect(device: BluetoothDevice, generation: Long, sppUuid: UUID) {
         activeGeneration = generation
+        event(device.address, "CONNECT_BEGIN session=$generation transport=SPP/RFCOMM uuid=$sppUuid")
         onState(ConnectionUiState(ConnectionPhase.CONNECTING, device.address, ConnectionType.CLASSIC))
         try {
+            event(device.address, "SDP_CACHED uuids=${device.uuids?.joinToString() ?: "unknown (not proof of absence)"}")
             adapter?.cancelDiscovery()
         } catch (error: SecurityException) {
             fail(
                 generation,
-                TransportError(TransportErrorKind.SECURITY_ERROR, error.message ?: "Cannot cancel discovery")
+                TransportError(TransportErrorKind.SECURITY_ERROR, "SPP discovery/UUID access failed", error)
             )
             return
         }
 
         classicConnectJob?.cancel()
         classicConnectJob = scope.launch(Dispatchers.IO) {
-            var socket: BluetoothSocket? = null
+            var socket: RfcommConnection? = null
             try {
-                socket = device.createRfcommSocketToServiceRecord(sppUuid)
+                socket = socketFactory(device, sppUuid)
                 withContext(Dispatchers.Main.immediate) {
                     if (generation != activeGeneration) {
                         safeCloseSocket(socket)
@@ -83,12 +90,17 @@ class ClassicConnectionManager(
                     return@launch
                 }
                 socket.connect()
+                // Acquire both streams from this connected socket before publishing CONNECTED.
+                val input = socket.input
+                val output = socket.output
                 withContext(Dispatchers.Main.immediate) {
                     if (generation != activeGeneration || classicSocket !== socket) {
                         safeCloseSocket(socket)
                         return@withContext
                     }
-                    startIo(socket, device.address, generation)
+                    check(socket.address == device.address) { "RFCOMM socket target changed" }
+                    event(device.address, "CONNECT_OK session=$generation transport=SPP/RFCOMM uuid=$sppUuid streams=ready")
+                    startIo(socket, input, output, device.address, generation)
                 }
             } catch (error: CancellationException) {
                 safeCloseSocket(socket)
@@ -101,7 +113,7 @@ class ClassicConnectionManager(
                             generation,
                             TransportError(
                                 TransportErrorKind.SECURITY_ERROR,
-                                error.message ?: "Classic connection permission denied"
+                                "SPP connect/streams permission denied: ${error.message}", error
                             )
                         )
                     }
@@ -114,7 +126,7 @@ class ClassicConnectionManager(
                             generation,
                             TransportError(
                                 TransportErrorKind.CONNECTION_FAILED,
-                                error.message ?: "Classic connection failed"
+                                "SPP connect/streams failed: ${error.message}", error
                             )
                         )
                     }
@@ -124,7 +136,12 @@ class ClassicConnectionManager(
     }
 
     fun enqueue(pending: PendingSend, generation: Long) {
-        if (generation != activeGeneration) return
+        if (generation != activeGeneration || pending.address != classicSocket?.address ||
+            pending.type != ConnectionType.CLASSIC) {
+            onSendComplete(pending, SendResult.Failed(pending.requestId,
+                SendFailureReason.DISCONNECTED, "SPP session/target no longer matches"))
+            return
+        }
         val channel = classicSendChannel
         val queued = channel?.trySend(pending)
         if (queued == null || queued.isFailure) {
@@ -148,6 +165,7 @@ class ClassicConnectionManager(
     }
 
     fun close() {
+        classicSocket?.let { event(it.address, "CLOSE session=$activeGeneration cancel IO; close socket to unblock read/write") }
         activeGeneration++
         classicSendChannel?.close()
         classicSendChannel = null
@@ -174,21 +192,35 @@ class ClassicConnectionManager(
         onFailed(generation, error)
     }
 
-    private fun startIo(socket: BluetoothSocket, address: String, generation: Long) {
+    private fun startIo(
+        socket: RfcommConnection,
+        input: InputStream,
+        output: OutputStream,
+        address: String,
+        generation: Long
+    ) {
         val channel = Channel<PendingSend>(CHANNEL_CAPACITY)
         classicSendChannel = channel
-        classicDecoder = Utf8StreamDecoder()
+        val decoder = Utf8StreamDecoder()
+        classicDecoder = decoder
         onState(ConnectionUiState(ConnectionPhase.CONNECTED, address, ConnectionType.CLASSIC))
         onConnected(address)
 
         classicWriterJob = scope.launch(Dispatchers.IO) {
             try {
                 for (pending in channel) {
-                    withContext(Dispatchers.Main.immediate) {
-                        startSendTimeout(socket, generation)
+                    val writable = withContext(Dispatchers.Main.immediate) {
+                        val current = generation == activeGeneration && classicSocket === socket &&
+                            pending.address == address && isPending(pending.requestId)
+                        if (current) {
+                            event(address, "WRITE_BEGIN session=$generation request=${pending.requestId} bytes=${pending.payload.size}")
+                            startSendTimeout(socket, generation)
+                        }
+                        current
                     }
-                    socket.outputStream.write(pending.payload)
-                    socket.outputStream.flush()
+                    if (!writable) continue
+                    output.write(pending.payload)
+                    output.flush()
                     withContext(Dispatchers.Main.immediate) {
                         if (classicSendTimedOut) {
                             fail(
@@ -199,7 +231,8 @@ class ClassicConnectionManager(
                         }
                         cancelSendTimeout()
                         if (generation == activeGeneration && isPending(pending.requestId)) {
-                            onLog(LogDirection.SENT, pending.text, ConnectionType.CLASSIC, address)
+                            onLog(LogDirection.SENT, pending.payload.toString(Charsets.UTF_8),
+                                ConnectionType.CLASSIC, address, pending.payload, pending.requestId)
                             onSendComplete(pending, SendResult.Sent(pending.requestId))
                         }
                     }
@@ -214,7 +247,7 @@ class ClassicConnectionManager(
                             generation,
                             TransportError(
                                 TransportErrorKind.SECURITY_ERROR,
-                                error.message ?: "Classic write permission denied"
+                                "SPP write permission denied: ${error.message}", error
                             )
                         )
                     }
@@ -228,7 +261,7 @@ class ClassicConnectionManager(
                             generation,
                             TransportError(
                                 if (timedOut) TransportErrorKind.WRITE_TIMEOUT else TransportErrorKind.WRITE_FAILED,
-                                error.message ?: if (timedOut) "Classic write timed out" else "Classic write failed"
+                                "SPP write failed: ${error.message}", error
                             )
                         )
                     }
@@ -239,8 +272,11 @@ class ClassicConnectionManager(
         classicReaderJob = scope.launch(Dispatchers.IO) {
             val buffer = ByteArray(CLASSIC_READ_BUFFER_SIZE)
             try {
+                withContext(Dispatchers.Main.immediate) {
+                    if (generation == activeGeneration) event(address, "RX_LOOP_STARTED session=$generation independent=IO")
+                }
                 while (true) {
-                    val count = socket.inputStream.read(buffer)
+                    val count = input.read(buffer)
                     if (count < 0) {
                         withContext(Dispatchers.Main.immediate) {
                             if (generation == activeGeneration) {
@@ -259,10 +295,9 @@ class ClassicConnectionManager(
                     val copy = buffer.copyOf(count)
                     withContext(Dispatchers.Main.immediate) {
                         if (generation == activeGeneration) {
-                            val text = classicDecoder?.decode(copy).orEmpty()
-                            if (text.isNotEmpty()) {
-                                onLog(LogDirection.RECEIVED, text, ConnectionType.CLASSIC, address)
-                            }
+                            val text = decoder.decode(copy)
+                            // Log every read, including incomplete UTF-8 sequences and control bytes.
+                            onLog(LogDirection.RECEIVED, text, ConnectionType.CLASSIC, address, copy, null)
                         }
                     }
                 }
@@ -275,7 +310,7 @@ class ClassicConnectionManager(
                             generation,
                             TransportError(
                                 TransportErrorKind.SECURITY_ERROR,
-                                error.message ?: "Classic read permission denied"
+                                "SPP read permission denied: ${error.message}", error
                             )
                         )
                     }
@@ -288,7 +323,7 @@ class ClassicConnectionManager(
                             generation,
                             TransportError(
                                 if (timedOut) TransportErrorKind.WRITE_TIMEOUT else TransportErrorKind.IO_ERROR,
-                                error.message ?: if (timedOut) "Classic write timed out" else "Classic read failed"
+                                "SPP read failed: ${error.message}", error
                             )
                         )
                     }
@@ -297,7 +332,7 @@ class ClassicConnectionManager(
         }
     }
 
-    private fun startSendTimeout(socket: BluetoothSocket, generation: Long) {
+    private fun startSendTimeout(socket: RfcommConnection, generation: Long) {
         cancelSendTimeout()
         classicSendTimedOut = false
         classicSendTimeoutJob = scope.launch(Dispatchers.Main.immediate) {
@@ -305,8 +340,8 @@ class ClassicConnectionManager(
             if (generation == activeGeneration && classicSocket === socket) {
                 classicSendTimedOut = true
                 classicSendTimeoutJob = null
-                classicSocket = null
-                safeCloseSocket(socket)
+                fail(generation, TransportError(TransportErrorKind.WRITE_TIMEOUT,
+                    "SPP write/flush exceeded ${CLASSIC_SEND_TIMEOUT_MS}ms; closing socket"))
             }
         }
     }
@@ -316,7 +351,11 @@ class ClassicConnectionManager(
         classicSendTimeoutJob = null
     }
 
-    private fun safeCloseSocket(socket: BluetoothSocket?) {
+    private fun event(address: String, text: String) {
+        onLog(LogDirection.EVENT, text, ConnectionType.CLASSIC, address, null, null)
+    }
+
+    private fun safeCloseSocket(socket: RfcommConnection?) {
         try {
             socket?.close()
         } catch (_: IOException) {

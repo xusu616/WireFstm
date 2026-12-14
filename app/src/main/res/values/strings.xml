@@ -128,9 +128,9 @@
 
     <string name="settings_section_log">日志与显示</string>
     <string name="settings_show_crlf">转义显示换行符</string>
-    <string name="settings_show_crlf_desc">显式显示 \\r、\\n 等控制字符</string>
+    <string name="settings_show_crlf_desc">切换普通文本的转义显示；原始字节日志始终保留 HEX 和转义文本</string>
     <string name="settings_auto_scroll">新日志自动滚屏</string>
-    <string name="settings_auto_scroll_desc">收到新日志时自动滚动到最底部</string>
+    <string name="settings_auto_scroll_desc">仅控制日志滚动，不影响后台接收和日志记录</string>
     <string name="settings_show_timestamps">显示毫秒时间戳</string>
     <string name="settings_show_timestamps_desc">每条日志展示精确到毫秒的时间戳</string>
 

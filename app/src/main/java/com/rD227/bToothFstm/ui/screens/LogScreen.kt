@@ -110,6 +110,19 @@ fun formatLogText(text: String, display: LogCRLFDisplay, hexMode: Boolean = fals
     }
 }
 
+fun formatLogEntry(entry: LogEntry, display: LogCRLFDisplay, hexMode: Boolean = false): String {
+    // Never reconstruct raw bytes from decoded text: partial/invalid UTF-8 is lossy.
+    if (entry.hex == null) return formatLogText(entry.text, display, hexMode = false)
+    val text = "UTF-8=\"${formatLogText(entry.text, LogCRLFDisplay.ESCAPED)}\""
+    val hex = "HEX=${entry.hex}"
+    return buildString {
+        append("${entry.byteCount} B")
+        entry.requestId?.let { append(" · request=$it") }
+        append('\n')
+        append(if (hexMode) "$hex\n$text" else "$text\n$hex")
+    }
+}
+
 @Composable
 fun LogScreen(
     modifier: Modifier = Modifier,
@@ -173,7 +186,7 @@ fun LogScreenContent(
     }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(displayedLogs.size) {
+    LaunchedEffect(displayedLogs.lastOrNull()?.id, settings.autoScrollLogs) {
         if (settings.autoScrollLogs && displayedLogs.isNotEmpty()) {
             listState.animateScrollToItem(displayedLogs.size - 1)
         }
@@ -325,7 +338,7 @@ fun LogEntryRow(
     showTimestamps: Boolean = true,
     hexMode: Boolean = false
 ) {
-    val isSent = entry.direction == LogDirection.SENT
+    val isSent = entry.direction == LogDirection.SENT || entry.direction == LogDirection.REQUEST
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.Top
@@ -362,10 +375,11 @@ fun LogEntryRow(
                 Text(
                     text = buildString {
                         append(
-                            if (isSent) {
-                                stringResource(R.string.log_sent)
-                            } else {
-                                stringResource(R.string.log_received)
+                            when (entry.direction) {
+                                LogDirection.REQUEST -> "请求发送"
+                                LogDirection.SENT -> "本地写入成功"
+                                LogDirection.RECEIVED -> "原始接收"
+                                LogDirection.EVENT -> "连接诊断"
                             }
                         )
                         append(" · ")
@@ -379,7 +393,7 @@ fun LogEntryRow(
                             )
                         )
                         append(" · ")
-                        append(compactAddress(entry.address))
+                        append(entry.address)
                     },
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
@@ -412,7 +426,7 @@ fun LogEntryRow(
                 modifier = Modifier.padding(top = 4.dp)
             ) {
                 Text(
-                    text = formatLogText(entry.text, textDisplay, hexMode),
+                    text = formatLogEntry(entry, textDisplay, hexMode),
                     style = MaterialTheme.typography.bodySmall.copy(
                         fontFamily = FontFamily.Monospace,
                         fontSize = 13.sp
@@ -447,11 +461,6 @@ fun EmptyLogPlaceholder(modifier: Modifier = Modifier) {
             )
         }
     }
-}
-
-private fun compactAddress(address: String): String {
-    val parts = address.split(':')
-    return if (parts.size >= 2) parts.takeLast(2).joinToString(":") else address.takeLast(5)
 }
 
 @Preview(showBackground = true, name = "Log — Light")

@@ -9,5 +9,7 @@ app/build
 .externalNativeBuild
 .cxx
 local.properties
+/keystore.properties
 /buildSrc/.gradle/*
 .kotlin/
+/app/release/

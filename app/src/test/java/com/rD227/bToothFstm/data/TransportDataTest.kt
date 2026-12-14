@@ -30,12 +30,21 @@ class TransportDataTest {
     fun frameCommand_withChecksum_appendsChecksumWithoutCrLf() {
         assertArrayEquals(
             byteArrayOf('R'.code.toByte(), 'E'.code.toByte(), 'A'.code.toByte(), 'D'.code.toByte(), 0x1C),
-            frameCommand("READ", addChecksum = true)
+            frameCommand("READ", addChecksum = true, appendCrlf = false)
         )
         assertArrayEquals(
             byteArrayOf(0x12, 0xAB.toByte(), 0x45, 0x02),
-            frameCommand("12 AB 45", addChecksum = true)
+            frameCommand("12 AB 45", addChecksum = true, appendCrlf = false)
         )
+    }
+
+    @Test
+    fun plainTextEcho_sendsExactUtf8WithSelectedTerminator() {
+        assertArrayEquals(byteArrayOf(0x68, 0x65, 0x6C, 0x6C, 0x6F), plainTextPayload("hello", LineEnding.NONE))
+        assertArrayEquals("hello\n".toByteArray(), plainTextPayload("hello", LineEnding.LF))
+        assertArrayEquals("hello\r\n".toByteArray(), plainTextPayload("hello", LineEnding.CRLF))
+        assertArrayEquals("READ".toByteArray(), plainTextPayload("READ", LineEnding.NONE))
+        assertArrayEquals("STATUS".toByteArray(), plainTextPayload("STATUS", LineEnding.NONE))
     }
 
     @Test

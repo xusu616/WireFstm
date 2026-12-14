@@ -19,6 +19,8 @@ import com.rD227.bToothFstm.data.SendResult
 import com.rD227.bToothFstm.data.TransportConfig
 import com.rD227.bToothFstm.data.TransportError
 import com.rD227.bToothFstm.data.TransportErrorKind
+import com.rD227.bToothFstm.data.TransportLogSink
+import com.rD227.bToothFstm.data.toHex
 import com.rD227.bToothFstm.data.bleChunkSize
 import com.rD227.bToothFstm.data.chunkPayload
 import com.rD227.bToothFstm.data.selectBleWriteType
@@ -43,7 +45,7 @@ class BleConnectionManager(
     private val onState: (ConnectionUiState) -> Unit,
     private val onConnected: (String) -> Unit,
     private val onSendComplete: (PendingSend, SendResult) -> Unit,
-    private val onLog: (LogDirection, String, ConnectionType, String) -> Unit,
+    private val onLog: TransportLogSink,
     private val onFailed: (Long, TransportError) -> Unit,
 ) {
     @Volatile
@@ -63,6 +65,8 @@ class BleConnectionManager(
     fun connect(device: BluetoothDevice, generation: Long, config: TransportConfig) {
         activeGeneration = generation
         connected = false
+        event(device.address, "CONNECT_BEGIN session=$generation transport=BLE service=${config.bleServiceUuid}" +
+            " characteristic=${config.bleCharacteristicUuid} (configured UUIDs; not auto-detected UART)")
         onState(ConnectionUiState(ConnectionPhase.CONNECTING, device.address, ConnectionType.BLE))
         val callback = createGattCallback(generation, config)
         try {
@@ -81,7 +85,7 @@ class BleConnectionManager(
         } catch (error: SecurityException) {
             fail(
                 generation,
-                TransportError(TransportErrorKind.SECURITY_ERROR, error.message ?: "BLE connection permission denied")
+                TransportError(TransportErrorKind.SECURITY_ERROR, "BLE connect: ${error.message}", error)
             )
         }
     }
@@ -145,6 +149,7 @@ class BleConnectionManager(
                     safeCloseGatt(gatt, disconnect = false)
                     return@launch
                 }
+                event(gatt.device.address, "GATT_STATE session=$generation status=$status state=$newState")
                 if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     remoteDisconnected(generation, status)
                     return@launch
@@ -173,7 +178,7 @@ class BleConnectionManager(
                                 generation,
                                 TransportError(
                                     TransportErrorKind.SECURITY_ERROR,
-                                    error.message ?: "Service discovery permission denied"
+                                    error.message ?: "Service discovery permission denied", error
                                 )
                             )
                             return@launch
@@ -198,12 +203,21 @@ class BleConnectionManager(
                     safeCloseGatt(gatt, disconnect = false)
                     return@launch
                 }
+                event(gatt.device.address, "SERVICE_DISCOVERY status=$status")
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     fail(
                         generation,
                         TransportError(TransportErrorKind.GATT_ERROR, "Service discovery failed ($status)")
                     )
                     return@launch
+                }
+                gatt.services.forEach { discovered ->
+                    event(gatt.device.address, "SERVICE uuid=${discovered.uuid}")
+                    discovered.characteristics.forEach { candidate ->
+                        event(gatt.device.address, "CHAR service=${discovered.uuid} uuid=${candidate.uuid}" +
+                            " properties=0x${candidate.properties.toString(16)}" +
+                            " descriptors=${candidate.descriptors.joinToString { it.uuid.toString() }}")
+                    }
                 }
                 val service = gatt.getService(config.bleServiceUuid)
                 if (service == null) {
@@ -252,6 +266,8 @@ class BleConnectionManager(
                 }
                 bleCharacteristic = characteristic
                 bleWriteType = writeType
+                event(gatt.device.address, "UART_TARGET configured service=${service.uuid}" +
+                    " char=${characteristic.uuid} writeType=$writeType notify=$canNotify indicate=$canIndicate")
                 negotiatedMtu = DEFAULT_MTU
                 val mtuStarted = try {
                     gatt.requestMtu(REQUESTED_MTU)
@@ -260,7 +276,7 @@ class BleConnectionManager(
                         generation,
                         TransportError(
                             TransportErrorKind.SECURITY_ERROR,
-                            error.message ?: "MTU request permission denied"
+                            error.message ?: "MTU request permission denied", error
                         )
                     )
                     return@launch
@@ -292,6 +308,7 @@ class BleConnectionManager(
                     return@launch
                 }
                 val characteristic = bleCharacteristic
+                event(gatt.device.address, "CCCD_RESULT uuid=${descriptor.uuid} status=$status")
                 if (
                     descriptor.uuid != CCCD_UUID ||
                     characteristic == null ||
@@ -310,6 +327,7 @@ class BleConnectionManager(
                 setupTimeoutJob?.cancel()
                 setupTimeoutJob = null
                 connected = true
+                event(gatt.device.address, "CONNECT_OK session=$generation transport=BLE notifications=ready")
                 onState(
                     ConnectionUiState(
                         ConnectionPhase.CONNECTED,
@@ -388,14 +406,18 @@ class BleConnectionManager(
                 )
                 return
             }
+            event(gatt.device.address, "NOTIFY_LOCAL success=true char=${characteristic.uuid} CCCD=${enableValue.toHex()}")
             val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                gatt.writeDescriptor(cccd, enableValue) == BluetoothStatusCodes.SUCCESS
+                val result = gatt.writeDescriptor(cccd, enableValue)
+                event(gatt.device.address, "CCCD_SUBMIT result=$result")
+                result == BluetoothStatusCodes.SUCCESS
             } else {
                 @Suppress("DEPRECATION")
                 cccd.value = enableValue
                 @Suppress("DEPRECATION")
                 gatt.writeDescriptor(cccd)
             }
+            event(gatt.device.address, "CCCD_SUBMIT started=$started")
             if (!started) {
                 fail(
                     generation,
@@ -410,7 +432,7 @@ class BleConnectionManager(
                 generation,
                 TransportError(
                     TransportErrorKind.SECURITY_ERROR,
-                    error.message ?: "Notification setup permission denied"
+                    error.message ?: "Notification setup permission denied", error
                 )
             )
         }
@@ -427,11 +449,15 @@ class BleConnectionManager(
                 safeCloseGatt(gatt, disconnect = false)
                 return@launch
             }
-            if (characteristic.uuid != bleCharacteristic?.uuid) return@launch
-            val text = bleDecoder?.decode(value).orEmpty()
-            if (text.isNotEmpty()) {
-                onLog(LogDirection.RECEIVED, text, ConnectionType.BLE, gatt.device.address)
+            // Preserve raw data even if an unexpected characteristic notifies.
+            if (characteristic.uuid != bleCharacteristic?.uuid) {
+                event(gatt.device.address, "RX unexpected characteristic=${characteristic.uuid}; no UART decode")
+                onLog(LogDirection.RECEIVED, value.toString(Charsets.UTF_8),
+                    ConnectionType.BLE, gatt.device.address, value, null)
+                return@launch
             }
+            val text = bleDecoder?.decode(value).orEmpty()
+            onLog(LogDirection.RECEIVED, text, ConnectionType.BLE, gatt.device.address, value, null)
         }
     }
 
@@ -493,8 +519,12 @@ class BleConnectionManager(
             return
         }
         val started = try {
+            event(gatt.device.address, "WRITE_BEGIN request=${active.pending.requestId} char=${characteristic.uuid}" +
+                " writeType=$writeType chunk=${active.chunkIndex} bytes=${chunk.size} HEX=${chunk.toHex()}")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                gatt.writeCharacteristic(characteristic, chunk, writeType) == BluetoothStatusCodes.SUCCESS
+                val result = gatt.writeCharacteristic(characteristic, chunk, writeType)
+                event(gatt.device.address, "WRITE_SUBMIT result=$result")
+                result == BluetoothStatusCodes.SUCCESS
             } else {
                 @Suppress("DEPRECATION")
                 characteristic.writeType = writeType
@@ -506,16 +536,17 @@ class BleConnectionManager(
         } catch (error: SecurityException) {
             fail(
                 generation,
-                TransportError(TransportErrorKind.SECURITY_ERROR, error.message ?: "BLE write permission denied")
+                TransportError(TransportErrorKind.SECURITY_ERROR, error.message ?: "BLE write permission denied", error)
             )
             return
         } catch (error: IllegalArgumentException) {
             fail(
                 generation,
-                TransportError(TransportErrorKind.WRITE_FAILED, error.message ?: "BLE write was rejected")
+                TransportError(TransportErrorKind.WRITE_FAILED, error.message ?: "BLE write was rejected", error)
             )
             return
         }
+        event(gatt.device.address, "WRITE_SUBMIT started=$started")
         if (!started) {
             fail(
                 generation,
@@ -546,6 +577,7 @@ class BleConnectionManager(
             return
         }
         if (characteristic.uuid != bleCharacteristic?.uuid || activeBleSend == null) return
+        event(gatt.device.address, "WRITE_CALLBACK status=$status char=${characteristic.uuid}")
         bleChunkTimeoutJob?.cancel()
         bleChunkTimeoutJob = null
         if (status != BluetoothGatt.GATT_SUCCESS) {
@@ -569,12 +601,18 @@ class BleConnectionManager(
         activeBleSend = null
         onLog(
             LogDirection.SENT,
-            active.pending.text,
+            active.pending.payload.toString(Charsets.UTF_8),
             active.pending.type,
-            active.pending.address
+            active.pending.address,
+            active.pending.payload,
+            active.pending.requestId
         )
         onSendComplete(active.pending, SendResult.Sent(active.pending.requestId))
         startNextBleSend(generation)
+    }
+
+    private fun event(address: String, text: String) {
+        onLog(LogDirection.EVENT, text, ConnectionType.BLE, address, null, null)
     }
 
     private data class ActiveBleSend(
