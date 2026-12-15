@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -354,7 +355,11 @@ fun LogEntryRow(
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
-                    imageVector = if (isSent) Icons.Default.ArrowUpward else Icons.Default.ArrowDownward,
+                    imageVector = when (entry.direction) {
+                        LogDirection.REQUEST, LogDirection.SENT -> Icons.Default.ArrowUpward
+                        LogDirection.RECEIVED -> Icons.Default.ArrowDownward
+                        LogDirection.EVENT -> Icons.Default.Info
+                    },
                     contentDescription = null,
                     tint = if (isSent) {
                         MaterialTheme.colorScheme.primary
