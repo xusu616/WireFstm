@@ -6,8 +6,11 @@ import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.os.Looper
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.click
 import androidx.compose.ui.geometry.Offset
@@ -24,6 +27,8 @@ import com.rD227.bToothFstm.data.ScanData.BleDevice
 import com.rD227.bToothFstm.data.SendResult
 import com.rD227.bToothFstm.data.TransportErrorKind
 import com.rD227.bToothFstm.ui.screens.QuickCommandSection
+import com.rD227.bToothFstm.ui.screens.CommandScreen
+import com.rD227.bToothFstm.viewmodel.CommandViewModel
 import com.rD227.bToothFstm.data.QuickCommand
 import com.rD227.bToothFstm.ui.screens.LogCRLFDisplay
 import com.rD227.bToothFstm.ui.screens.LogScreen
@@ -175,6 +180,23 @@ class QuickCommandTest {
 
     @After
     fun tearDown() = fixture.close()
+
+    @Test
+    fun customSendButtonAppearsWithTextAndClosesAfterSuccessfulWrite() {
+        val socket = TestRfcommConnection()
+        fixture.connect(socket)
+        fixture.awaitConnected()
+        val commands = CommandViewModel(fixture.app)
+        compose.setContent { CommandScreen(fixture.vm, commands) }
+        val send = compose.onNodeWithContentDescription("发送")
+        send.assertDoesNotExist()
+        compose.onNode(hasSetTextAction()).performTextInput("hello")
+        send.performClick()
+        await { socket.writtenBytes().isNotEmpty() }
+        compose.waitForIdle()
+        assertArrayEquals("hello".toByteArray(), socket.writtenBytes())
+        send.assertDoesNotExist()
+    }
 
     @Test
     fun quickButton_usesPersistedEndingAndShowsReplyAfterLeavingControlPage() {

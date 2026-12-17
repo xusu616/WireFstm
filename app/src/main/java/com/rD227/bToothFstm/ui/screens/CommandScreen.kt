@@ -3,8 +3,11 @@ package com.rD227.bToothFstm.ui.screens
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.activity.compose.BackHandler
@@ -773,10 +776,8 @@ private fun CustomCommandInput(
     onValueChange: (String) -> Unit,
     onSend: () -> Unit
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
+    val canSend = value.isNotBlank()
+    Row(verticalAlignment = Alignment.CenterVertically) {
         OutlinedTextField(
             value = value,
             onValueChange = onValueChange,
@@ -784,23 +785,38 @@ private fun CustomCommandInput(
             singleLine = true,
             shape = RoundedCornerShape(14.dp),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-            keyboardActions = KeyboardActions(onSend = { if (value.isNotBlank()) onSend() }),
+            keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
             modifier = Modifier.weight(1f)
         )
-        FilledIconButton(
-            onClick = onSend,
-            enabled = value.isNotBlank(),
-            shape = RoundedCornerShape(14.dp),
-            colors = IconButtonDefaults.filledIconButtonColors(
-                containerColor = MaterialTheme.colorScheme.primary
-            ),
-            modifier = Modifier.size(56.dp)
+        AnimatedVisibility(
+            visible = canSend,
+            enter = expandHorizontally(
+                expandFrom = Alignment.Start,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessLow
+                )
+            ) + scaleIn(
+                initialScale = 0.8f,
+                animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy)
+            ) + fadeIn(),
+            exit = shrinkHorizontally(shrinkTowards = Alignment.Start) + fadeOut()
         ) {
-            Icon(
-                Icons.AutoMirrored.Filled.Send,
-                contentDescription = stringResource(R.string.send),
-                modifier = Modifier.size(22.dp)
-            )
+            FilledIconButton(
+                onClick = onSend,
+                enabled = canSend,
+                shape = RoundedCornerShape(14.dp),
+                colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primary
+                ),
+                modifier = Modifier.padding(start = 10.dp).size(56.dp)
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.Send,
+                    contentDescription = stringResource(R.string.send),
+                    modifier = Modifier.size(22.dp)
+                )
+            }
         }
     }
 }
