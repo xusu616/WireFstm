@@ -58,13 +58,14 @@ class ClassicConnectionManager(
     private var classicSendTimedOut = false
     private var classicDecoder: Utf8StreamDecoder? = null
 
-    fun connect(device: BluetoothDevice, generation: Long, sppUuid: UUID) {
+    @JvmOverloads
+    fun connect(device: BluetoothDevice, generation: Long, sppUuid: UUID, cancelDiscovery: Boolean = true) {
         activeGeneration = generation
         event(device.address, "CONNECT_BEGIN session=$generation transport=SPP/RFCOMM uuid=$sppUuid")
         onState(ConnectionUiState(ConnectionPhase.CONNECTING, device.address, ConnectionType.CLASSIC))
         try {
             event(device.address, "SDP_CACHED uuids=${device.uuids?.joinToString() ?: "unknown (not proof of absence)"}")
-            adapter?.cancelDiscovery()
+            if (cancelDiscovery) adapter?.cancelDiscovery()
         } catch (error: SecurityException) {
             fail(
                 generation,

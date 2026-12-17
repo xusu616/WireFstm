@@ -7,6 +7,7 @@ class ScanData {
         val rssi: Int,
         val isConnected: Boolean = false,
         val isPaired: Boolean = false,
-        val deviceType: ConnectionType
+        val deviceType: ConnectionType,
+        val fromPreviousScan: Boolean = false
     )
 }

@@ -1,7 +1,5 @@
 package com.rD227.bToothFstm.ui.screens
 
-import android.Manifest
-import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.EaseInOut
@@ -100,15 +98,7 @@ fun ScanScreen(
             } else if (scanViewModel.hasPermission) {
                 scanViewModel.startScan()
             } else {
-                val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    arrayOf(
-                        Manifest.permission.BLUETOOTH_SCAN,
-                        Manifest.permission.BLUETOOTH_CONNECT
-                    )
-                } else {
-                    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
-                }
-                permissionLauncher.launch(permissions)
+                permissionLauncher.launch(scanViewModel.scanPermissions)
             }
         },
         onConnect = scanViewModel::connectDevice,

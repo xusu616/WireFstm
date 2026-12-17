@@ -18,6 +18,8 @@
     <string name="connected">已连接</string>
     <string name="disconnected">未连接</string>
     <string name="paired">已配对</string>
+    <string name="previous_scan">上次扫描</string>
+    <string name="current_scan">本次扫描</string>
     <string name="signal_strength">信号强度</string>
 
     <!-- Control Screen -->

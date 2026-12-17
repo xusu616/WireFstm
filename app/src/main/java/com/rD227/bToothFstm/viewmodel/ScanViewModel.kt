@@ -1,5 +1,6 @@
 package com.rD227.bToothFstm.viewmodel
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Application
 import android.bluetooth.BluetoothAdapter
@@ -12,8 +13,10 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -50,6 +53,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
@@ -66,8 +72,19 @@ class ScanViewModel @JvmOverloads constructor(
         (application.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
     private val preferences = application.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
 
-    var hasPermission by mutableStateOf(false)
-        private set
+    val scanPermissions: Array<String>
+        get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+
+    val hasPermission: Boolean
+        get() = scanPermissions.all { app.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
+    val canConnect: Boolean
+        get() = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            app.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
     var isScanning by mutableStateOf(false)
         private set
 
@@ -95,6 +112,14 @@ class ScanViewModel @JvmOverloads constructor(
     private val _pairedDevices = mutableStateListOf<BleDevice>()
     val pairedDevices: List<BleDevice>
         get() = _pairedDevices
+
+    private var previousScan by mutableStateOf<List<BleDevice>>(emptyList())
+    val deviceChoices by derivedStateOf {
+        val live = _devices.filterNot { it.isPaired }
+        val known = (_pairedDevices + live + previousScan).distinctBy { it.address }
+        known.filter { !filterUnknownDevices || it.isPaired || it.name != UNKNOWN_DEVICE_NAME }
+            .map { it.copy(isConnected = it.address == connectedAddress) }
+    }
 
     var connectionState by mutableStateOf(ConnectionUiState())
         private set
@@ -199,7 +224,6 @@ class ScanViewModel @JvmOverloads constructor(
     }
 
     fun onPermissionResult(granted: Boolean) {
-        hasPermission = granted
         if (granted) {
             loadPairedDevices()
             startScan()
@@ -296,7 +320,7 @@ class ScanViewModel @JvmOverloads constructor(
     }
 
     fun connectDevice(device: BleDevice) {
-        if (!hasPermission) {
+        if (!canConnect) {
             setIdleError(TransportErrorKind.PERMISSION_DENIED, "Bluetooth permission is required")
             return
         }
@@ -370,7 +394,12 @@ class ScanViewModel @JvmOverloads constructor(
     }
 
     fun loadPairedDevices() {
-        if (!hasPermission) return
+        if (!canConnect) {
+            _pairedDevices.clear()
+            previousScan = emptyList()
+            return
+        }
+        previousScan = if (hasPermission) readScanResults() else emptyList()
         val adapter = bluetoothAdapter ?: run {
             setIdleError(TransportErrorKind.ADAPTER_UNAVAILABLE, "Bluetooth adapter is unavailable")
             return
@@ -381,14 +410,15 @@ class ScanViewModel @JvmOverloads constructor(
             setIdleError(TransportErrorKind.SECURITY_ERROR, error.message ?: "Cannot read paired devices")
             return
         }
-        val discoveredByAddress = _devices.associateBy { it.address }
+        val discoveredByAddress = (previousScan + _devices).associateBy { it.address }
         _pairedDevices.clear()
         bonded.sortedBy { it.address }.forEach { btDevice ->
             val discovered = discoveredByAddress[btDevice.address]
             val type = safeResolvedType(btDevice, discovered?.deviceType)
             _pairedDevices.add(
                 BleDevice(
-                    name = safeDeviceName(btDevice),
+                    name = safeDeviceName(btDevice).takeUnless { it == UNKNOWN_DEVICE_NAME }
+                        ?: discovered?.name ?: UNKNOWN_DEVICE_NAME,
                     address = btDevice.address,
                     rssi = discovered?.rssi ?: DEFAULT_RSSI,
                     isConnected = btDevice.address == connectedAddress,
@@ -396,6 +426,47 @@ class ScanViewModel @JvmOverloads constructor(
                     deviceType = type
                 )
             )
+        }
+    }
+
+    // Android owns bond state. Only remember scan results that aren't already paired.
+    private fun saveScanResults() {
+        if (_devices.isEmpty()) return
+        val snapshot = JSONArray()
+        for (device in _devices) {
+            if (device.isPaired) continue
+            snapshot.put(JSONObject().apply {
+                put("address", device.address)
+                put("name", device.name)
+                put("type", device.deviceType.name)
+            })
+        }
+        preferences.edit { putString(KEY_PREVIOUS_SCAN, snapshot.toString()) }
+    }
+
+    private fun readScanResults(): List<BleDevice> {
+        val saved = preferences.getString(KEY_PREVIOUS_SCAN, null) ?: return emptyList()
+        val snapshot = try {
+            JSONArray(saved)
+        } catch (error: JSONException) {
+            Log.w(tag, "Invalid scan cache, discarding it", error)
+            preferences.edit { remove(KEY_PREVIOUS_SCAN) }
+            return emptyList()
+        }
+        return buildList {
+            for (index in 0 until snapshot.length()) {
+                val entry = snapshot.optJSONObject(index) ?: continue
+                val address = entry.optString("address")
+                if (!BluetoothAdapter.checkBluetoothAddress(address)) continue
+                val type = ConnectionType.entries.find { it.name == entry.optString("type") } ?: continue
+                add(BleDevice(
+                    name = entry.optString("name").ifBlank { UNKNOWN_DEVICE_NAME },
+                    address = address,
+                    rssi = DEFAULT_RSSI,
+                    deviceType = type,
+                    fromPreviousScan = true
+                ))
+            }
         }
     }
 
@@ -601,7 +672,12 @@ class ScanViewModel @JvmOverloads constructor(
         pendingBondAddress = null
         pendingBondGeneration = 0L
         unregisterBondReceiver()
-        classicManager.connect(device, generation, transportConfig.sppUuid)
+        // On Android 12+ a paired device can be connected with CONNECT alone,
+        // but cancelling discovery requires the separate SCAN permission.
+        classicManager.connect(
+            device, generation, transportConfig.sppUuid,
+            cancelDiscovery = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || hasPermission
+        )
     }
 
     private fun beginConnection(address: String, type: ConnectionType): Long {
@@ -808,6 +884,7 @@ class ScanViewModel @JvmOverloads constructor(
     }
 
     private fun updateScanningState() {
+        if (isScanning && !bleScanActive && !classicScanActive) saveScanResults()
         isScanning = bleScanActive || classicScanActive
     }
 
@@ -828,7 +905,7 @@ class ScanViewModel @JvmOverloads constructor(
         }
         bleScanActive = false
         classicScanActive = false
-        isScanning = false
+        updateScanningState()
     }
 
     private fun registerClassicReceiver() {
@@ -906,6 +983,7 @@ class ScanViewModel @JvmOverloads constructor(
 
     private companion object {
         const val PREFERENCES_NAME = "transport_config"
+        const val KEY_PREVIOUS_SCAN = "previous_scan"
         const val KEY_BLE_SERVICE_UUID = "ble_service_uuid"
         const val KEY_BLE_CHARACTERISTIC_UUID = "ble_characteristic_uuid"
         const val KEY_SPP_UUID = "spp_uuid"

@@ -1,5 +1,6 @@
 package com.rD227.bToothFstm.util
 
+import android.Manifest
 import android.app.Application
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
@@ -158,6 +159,19 @@ class BluetoothEchoTest {
     }
 
     @Test
+    fun pairedDevice_connectsWithoutCancellingDiscoveryWhenOnlyConnectIsGranted() {
+        fixture.vm.stopScan()
+        val adapter = fixture.app.getSystemService(BluetoothManager::class.java).adapter
+        assertTrue(adapter.startDiscovery())
+        shadowOf(fixture.app).denyPermissions(Manifest.permission.BLUETOOTH_SCAN)
+        assertFalse(fixture.vm.hasPermission)
+        assertTrue(fixture.vm.canConnect)
+        fixture.connect(TestRfcommConnection())
+        fixture.awaitConnected()
+        assertTrue(adapter.isDiscovering)
+    }
+
+    @Test
     fun disconnectWhileConnectIsBlocked_doesNotLaterResurrectConnection() {
         val socket = TestRfcommConnection(connectGate = CountDownLatch(1))
         fixture.connect(socket)
@@ -180,6 +194,23 @@ class QuickCommandTest {
 
     @After
     fun tearDown() = fixture.close()
+
+    @Test
+    fun devicePicker_showsSystemBondsOnFirstOpenWithoutScanning() {
+        fixture.vm.stopScan()
+        val adapter = fixture.app.getSystemService(BluetoothManager::class.java).adapter
+        val device = adapter.getRemoteDevice(ADDRESS)
+        shadowOf(device).setName("HC-06")
+        shadowOf(adapter).setBondedDevices(setOf(device))
+        val coldStart = ScanViewModel(fixture.app)
+        val commands = CommandViewModel(fixture.app)
+
+        compose.setContent { CommandScreen(coldStart, commands) }
+        compose.onNodeWithContentDescription("选择设备").performClick()
+        compose.onNodeWithText("HC-06").assertExists()
+        compose.onNodeWithText("已配对", substring = true).assertExists()
+        assertFalse(coldStart.isScanning)
+    }
 
     @Test
     fun customSendButtonAppearsWithTextAndClosesAfterSuccessfulWrite() {
@@ -301,6 +332,7 @@ private class EchoFixture : AutoCloseable {
             synchronized(sockets) { requestedUuids.add(uuid); sockets.removeFirst() }
         }
         store.put("echo-test", vm)
+        shadowOf(app).grantPermissions(*vm.scanPermissions)
         vm.onPermissionResult(true)
     }
 

@@ -1,5 +1,7 @@
 package com.rD227.bToothFstm.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -149,7 +151,7 @@ fun CommandScreen(
     val connectionState = scanViewModel.connectionState
     val targetDevice = connectionState.address?.let { address ->
         scanViewModel.devices.firstOrNull { it.address == address }
-            ?: scanViewModel.pairedDevices.firstOrNull { it.address == address }
+            ?: scanViewModel.deviceChoices.firstOrNull { it.address == address }
     }
     var customInput by rememberSaveable { mutableStateOf("") }
     var pendingCustomRequestId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -157,6 +159,11 @@ fun CommandScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val sendResult = scanViewModel.lastSendResult
     val failureMessage = sendResultMessage(sendResult)
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        scanViewModel.loadPairedDevices()
+    }
 
     LaunchedEffect(sendResult?.requestId) {
         val result = sendResult ?: return@LaunchedEffect
@@ -182,7 +189,7 @@ fun CommandScreen(
         state = CommandScreenUiState(
             connectionState = connectionState,
             targetDevice = targetDevice,
-            pairedDevices = scanViewModel.pairedDevices,
+            pairedDevices = scanViewModel.deviceChoices,
             customInput = customInput,
             bleServiceUuid = scanViewModel.transportConfig.bleServiceUuid.toString(),
             bleCharUuid = scanViewModel.transportConfig.bleCharacteristicUuid.toString(),
@@ -202,7 +209,13 @@ fun CommandScreen(
             },
             onConnect = scanViewModel::connectDevice,
             onDisconnect = scanViewModel::disconnectDevice,
-            onLoadPairedDevices = scanViewModel::loadPairedDevices,
+            onLoadPairedDevices = {
+                if (scanViewModel.canConnect) {
+                    scanViewModel.loadPairedDevices()
+                } else {
+                    permissionLauncher.launch(scanViewModel.scanPermissions)
+                }
+            },
             onUuidChange = scanViewModel::updateTransportConfig,
             onAddCommand = commandViewModel::addQuickCommand,
             onUpdateCommand = commandViewModel::updateQuickCommand,
@@ -550,7 +563,7 @@ fun DevicesSheet(
             )
 
             val fraction = when {
-                devices.isEmpty() -> 0.2f
+                devices.size <= 1 -> 0.2f
                 devices.size <= 5 -> 0.1f * devices.size
                 else -> 0.5f
             }
@@ -613,8 +626,13 @@ fun DevicesSheet(
                                                 style = MaterialTheme.typography.titleSmall,
                                                 fontWeight = FontWeight.Medium
                                             )
+                                            val source = when {
+                                                device.isPaired -> stringResource(R.string.paired)
+                                                device.fromPreviousScan -> stringResource(R.string.previous_scan)
+                                                else -> stringResource(R.string.current_scan)
+                                            }
                                             Text(
-                                                "${device.address} · ${connectionTypeLabel(device.deviceType)}",
+                                                "${device.address} · ${connectionTypeLabel(device.deviceType)} · $source",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )

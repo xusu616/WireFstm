@@ -1,17 +1,27 @@
 package com.rD227.bToothFstm.viewmodel
 
+import android.Manifest
 import android.app.Application
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import com.rD227.bToothFstm.data.ConnectionType
 import com.rD227.bToothFstm.data.UuidField
 import com.rD227.bToothFstm.data.UuidUpdateResult
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
@@ -27,6 +37,64 @@ class ScanViewModelConfigTest {
     @After
     fun tearDown() {
         preferences().edit().clear().commit()
+    }
+
+    @Test
+    @Config(sdk = [33])
+    fun coldStart_readsBondsWithoutScanningAndReflectsUnpairing() {
+        shadowOf(application).grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
+        val adapter = application.getSystemService(BluetoothManager::class.java).adapter
+        val device = adapter.getRemoteDevice("00:26:09:01:03:C7")
+        shadowOf(device).setName("HC-06")
+        shadowOf(device).setType(BluetoothDevice.DEVICE_TYPE_CLASSIC)
+        shadowOf(adapter).setBondedDevices(setOf(device))
+
+        val vm = ScanViewModel(application)
+        vm.loadPairedDevices()
+        assertFalse(vm.isScanning)
+        assertTrue(vm.deviceChoices.single().isPaired)
+        assertEquals("HC-06", vm.deviceChoices.single().name)
+        assertEquals(ConnectionType.CLASSIC, vm.deviceChoices.single().deviceType)
+
+        shadowOf(adapter).setBondedDevices(emptySet())
+        vm.loadPairedDevices()
+        assertTrue(vm.deviceChoices.isEmpty())
+    }
+
+    @Test
+    @Config(sdk = [33])
+    fun lastScan_survivesRecreationAndMergesWithCurrentBond() {
+        val first = ScanViewModel(application)
+        shadowOf(application).grantPermissions(*first.scanPermissions)
+        val adapter = application.getSystemService(BluetoothManager::class.java).adapter
+        @Suppress("DEPRECATION")
+        adapter.enable()
+        val device = adapter.getRemoteDevice("12:34:56:78:9A:BC")
+        shadowOf(device).setName("Sensor")
+        shadowOf(device).setType(BluetoothDevice.DEVICE_TYPE_LE)
+        first.startScan()
+        @Suppress("DEPRECATION")
+        shadowOf(adapter.bluetoothLeScanner).scanCallbacks.single().onScanResult(
+            ScanSettings.CALLBACK_TYPE_ALL_MATCHES, ScanResult(device, null, -42, 1)
+        )
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(device.address, first.devices.single().address)
+        first.stopScan()
+
+        val restored = ScanViewModel(application)
+        restored.loadPairedDevices()
+        val cached = restored.deviceChoices.single()
+        assertEquals(device.address, cached.address)
+        assertEquals(ConnectionType.BLE, cached.deviceType)
+        assertTrue(cached.fromPreviousScan)
+        assertFalse(cached.isConnected)
+        assertFalse(cached.isPaired)
+        assertTrue(restored.devices.isEmpty())
+
+        shadowOf(adapter).setBondedDevices(setOf(device))
+        restored.loadPairedDevices()
+        assertTrue(restored.deviceChoices.single().isPaired)
+        assertFalse(restored.deviceChoices.single().fromPreviousScan)
     }
 
     @Test
