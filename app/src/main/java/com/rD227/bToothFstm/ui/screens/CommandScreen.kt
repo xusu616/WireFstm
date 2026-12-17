@@ -7,10 +7,14 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,11 +26,11 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.items
@@ -41,6 +45,7 @@ import androidx.compose.material.icons.filled.BluetoothConnected
 import androidx.compose.material.icons.filled.BluetoothDisabled
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PowerSettingsNew
@@ -56,7 +61,6 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -72,8 +76,10 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -81,10 +87,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.rD227.bToothFstm.R
@@ -96,7 +104,6 @@ import com.rD227.bToothFstm.data.ConnectionType
 import com.rD227.bToothFstm.data.ConnectionUiState
 import com.rD227.bToothFstm.data.LogData
 import com.rD227.bToothFstm.data.LogFilter
-import com.rD227.bToothFstm.data.LineEnding
 import com.rD227.bToothFstm.data.QuickCommand
 import com.rD227.bToothFstm.data.ScanData.BleDevice
 import com.rD227.bToothFstm.data.SendFailureReason
@@ -108,6 +115,8 @@ import com.rD227.bToothFstm.data.UuidUpdateResult
 import com.rD227.bToothFstm.ui.theme.AppTheme
 import com.rD227.bToothFstm.viewmodel.CommandViewModel
 import com.rD227.bToothFstm.viewmodel.ScanViewModel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -134,8 +143,6 @@ fun CommandScreen(
     onOpenSettings: () -> Unit = {}
 ) {
     val autoChecksum = settings.autoChecksum
-    val appendCrlf = settings.appendCrlf
-    val hexMode = settings.hexMode
     val connectionState = scanViewModel.connectionState
     val targetDevice = connectionState.address?.let { address ->
         scanViewModel.devices.firstOrNull { it.address == address }
@@ -183,9 +190,10 @@ fun CommandScreen(
         ),
         actions = CommandScreenActions(
             onCustomInputChange = { customInput = it },
-            onQuickSend = { scanViewModel.sendCommand(it, autoChecksum, appendCrlf, hexMode) },
+            onQuickSend = { scanViewModel.sendCommand(it, settings) },
+            onQuickHold = { scanViewModel.repeatCommand(it, settings) },
             onCustomSend = { submittedText ->
-                val requestId = scanViewModel.sendCommand(submittedText, autoChecksum, appendCrlf, hexMode)
+                val requestId = scanViewModel.sendCommand(submittedText, settings)
                 pendingCustomRequestId = requestId
                 pendingCustomText = submittedText
             },
@@ -195,8 +203,7 @@ fun CommandScreen(
             onUuidChange = scanViewModel::updateTransportConfig,
             onAddCommand = commandViewModel::addQuickCommand,
             onUpdateCommand = commandViewModel::updateQuickCommand,
-            onDeleteCommand = commandViewModel::deleteQuickCommand,
-            onHelloSend = { scanViewModel.sendPlainText("hello", it) }
+            onDeleteCommand = commandViewModel::deleteQuickCommand
         ),
         onOpenSettings = onOpenSettings,
         modifier = modifier,
@@ -292,16 +299,14 @@ fun CommandScreenContent(
             QuickCommandSection(
                 commands = state.quickCommands,
                 onSend = actions.onQuickSend,
-                onLongClick = { editingCommandIndex = it }
+                connected = state.connectionState.phase == ConnectionPhase.CONNECTED,
+                onHold = actions.onQuickHold,
+                onEdit = { editingCommandIndex = it }
             )
             CustomCommandInput(
                 value = state.customInput,
                 onValueChange = actions.onCustomInputChange,
                 onSend = { actions.onCustomSend(state.customInput) }
-            )
-            HelloEchoTest(
-                connected = state.connectionState.phase == ConnectionPhase.CONNECTED,
-                onSend = actions.onHelloSend
             )
             Text(
                 stringResource(R.string.quicklyLog),
@@ -375,23 +380,6 @@ fun CommandScreenContent(
                 )
             }
         }
-    }
-}
-
-@Composable
-internal fun HelloEchoTest(connected: Boolean, onSend: (LineEnding) -> Unit) {
-    var ending by rememberSaveable { mutableStateOf(LineEnding.NONE) }
-    Column {
-        Text("纯文本回显测试", style = MaterialTheme.typography.titleSmall)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            LineEnding.entries.forEach { value ->
-                FilterChip(selected = ending == value, onClick = { ending = value },
-                    label = { Text(value.label) })
-            }
-            Button(enabled = connected, onClick = { onSend(ending) }) { Text("hello") }
-        }
-        Text("UTF-8 · 单次发送 · 无校验 · 无轮询/循环；无换行时等待约 200ms 回显",
-            style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -661,43 +649,82 @@ fun DevicesSheet(
 }
 
 @Composable
-private fun QuickCommandSection(
+internal fun QuickCommandSection(
     commands: List<QuickCommand>,
+    connected: Boolean,
     onSend: (String) -> Unit,
-    onLongClick: (Int) -> Unit
+    onHold: suspend (QuickCommand) -> Unit,
+    onEdit: (Int) -> Unit
 ) {
+    var editing by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = editing) { editing = false }
     Column {
-        Text(
-            text = stringResource(R.string.quick_commands),
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(bottom = 10.dp)
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = stringResource(R.string.quick_commands),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = { editing = !editing }) {
+                Text(stringResource(if (editing) R.string.quick_edit_done else R.string.quick_edit))
+            }
+        }
         LazyVerticalGrid(
             columns = GridCells.Fixed(3),
+            modifier = Modifier.heightIn(max = 280.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(4.dp)
         ) {
             items(commands.size) { index ->
-                QuickCommandCard(
-                    command = commands[index],
-                    onClick = { onSend(commands[index].command) },
-                    onLongClick = { onLongClick(index) }
-                )
+                val command = commands[index]
+                key(command, editing, connected) {
+                    QuickCommandCard(
+                        command = command,
+                        editing = editing,
+                        connected = connected,
+                        onClick = { if (editing) onEdit(index) else onSend(command.command) },
+                        onHold = onHold
+                    )
+                }
             }
         }
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun QuickCommandCard(
     command: QuickCommand,
+    editing: Boolean,
+    connected: Boolean,
     onClick: () -> Unit,
-    onLongClick: () -> Unit
+    onHold: suspend (QuickCommand) -> Unit
 ) {
+    val currentHold by rememberUpdatedState(onHold)
+    // Observe taps before clickable handles release. Consume only a completed hold.
+    val repeatGesture = if (editing || !connected) Modifier else Modifier.pointerInput(command) {
+        coroutineScope {
+            awaitEachGesture {
+                awaitFirstDown()
+                val finished = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                    waitForUpOrCancellation() != null
+                }
+                if (finished != null) return@awaitEachGesture
+
+                val repeating = launch { currentHold(command) }
+                try {
+                    waitForUpOrCancellation()?.consume()
+                } finally {
+                    repeating.cancel()
+                }
+            }
+        }
+    }
     ElevatedCard(
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.elevatedCardColors(
@@ -707,7 +734,7 @@ private fun QuickCommandCard(
                 MaterialTheme.colorScheme.surfaceVariant
             }
         ),
-        modifier = Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
+        modifier = Modifier.clickable(onClick = onClick).then(repeatGesture)
     ) {
         Column(
             modifier = Modifier
@@ -717,7 +744,7 @@ private fun QuickCommandCard(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Icon(
-                imageVector = getIconByName(command.iconName),
+                imageVector = if (editing) Icons.Default.Edit else getIconByName(command.iconName),
                 contentDescription = null,
                 tint = if (command.isDestructive) {
                     MaterialTheme.colorScheme.error
@@ -746,43 +773,34 @@ private fun CustomCommandInput(
     onValueChange: (String) -> Unit,
     onSend: () -> Unit
 ) {
-    Column {
-        Text(
-            text = stringResource(R.string.custom_command),
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(bottom = 10.dp)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            placeholder = { Text(stringResource(R.string.command_hint)) },
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(onSend = { if (value.isNotBlank()) onSend() }),
+            modifier = Modifier.weight(1f)
         )
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        FilledIconButton(
+            onClick = onSend,
+            enabled = value.isNotBlank(),
+            shape = RoundedCornerShape(14.dp),
+            colors = IconButtonDefaults.filledIconButtonColors(
+                containerColor = MaterialTheme.colorScheme.primary
+            ),
+            modifier = Modifier.size(56.dp)
         ) {
-            OutlinedTextField(
-                value = value,
-                onValueChange = onValueChange,
-                placeholder = { Text(stringResource(R.string.command_hint)) },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { if (value.isNotBlank()) onSend() }),
-                modifier = Modifier.weight(1f)
+            Icon(
+                Icons.AutoMirrored.Filled.Send,
+                contentDescription = stringResource(R.string.send),
+                modifier = Modifier.size(22.dp)
             )
-            FilledIconButton(
-                onClick = onSend,
-                enabled = value.isNotBlank(),
-                shape = RoundedCornerShape(14.dp),
-                colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = MaterialTheme.colorScheme.primary
-                ),
-                modifier = Modifier.size(56.dp)
-            ) {
-                Icon(
-                    Icons.AutoMirrored.Filled.Send,
-                    contentDescription = stringResource(R.string.send),
-                    modifier = Modifier.size(22.dp)
-                )
-            }
         }
     }
 }
@@ -903,6 +921,10 @@ private fun QuickCommandEditDialog(
 ) {
     var label by remember(command) { mutableStateOf(command?.label.orEmpty()) }
     var commandText by remember(command) { mutableStateOf(command?.command.orEmpty()) }
+    var intervalText by remember(command) {
+        mutableStateOf((command?.repeatIntervalMs ?: QuickCommand.DEFAULT_REPEAT_INTERVAL_MS).toString())
+    }
+    val intervalMs = intervalText.toLongOrNull()?.takeIf { it > 0 }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -914,7 +936,10 @@ private fun QuickCommandEditDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 OutlinedTextField(
                     value = label,
                     onValueChange = { label = it },
@@ -932,6 +957,19 @@ private fun QuickCommandEditDialog(
                     modifier = Modifier.fillMaxWidth(),
                     placeholder = { Text(stringResource(R.string.command_example)) }
                 )
+                OutlinedTextField(
+                    value = intervalText,
+                    onValueChange = { intervalText = it },
+                    label = { Text(stringResource(R.string.quick_interval)) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    isError = intervalMs == null,
+                    supportingText = if (intervalMs == null) {
+                        { Text(stringResource(R.string.quick_interval_error)) }
+                    } else null,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         },
         confirmButton = {
@@ -942,11 +980,12 @@ private fun QuickCommandEditDialog(
                             label = label,
                             command = commandText,
                             iconName = command?.iconName ?: "Refresh",
-                            isDestructive = command?.isDestructive ?: false
+                            isDestructive = command?.isDestructive ?: false,
+                            repeatIntervalMs = requireNotNull(intervalMs)
                         )
                     )
                 },
-                enabled = label.isNotBlank() && commandText.isNotBlank()
+                enabled = label.isNotBlank() && commandText.isNotBlank() && intervalMs != null
             ) {
                 Text(stringResource(R.string.confirm))
             }

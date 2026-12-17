@@ -12,14 +12,16 @@ import androidx.core.content.edit
 
 data class AppSettingsState(
     val autoChecksum: Boolean = false,
-    val appendCrlf: Boolean = false,
+    val lineEnding: LineEnding = LineEnding.NONE,
     val hexMode: Boolean = false,
     val sortByRssi: Boolean = true,
     val filterUnknownDevices: Boolean = false,
     val showCrlf: Boolean = false,
     val autoScrollLogs: Boolean = true,
     val showTimestamps: Boolean = true
-)
+) {
+    val appendCrlf: Boolean get() = lineEnding == LineEnding.CRLF
+}
 
 class AppSettingsManager(context: Context) {
     private val prefs: SharedPreferences =
@@ -31,7 +33,11 @@ class AppSettingsManager(context: Context) {
     private fun load(): AppSettingsState {
         return AppSettingsState(
             autoChecksum = prefs.getBoolean(KEY_AUTO_CHECKSUM, false),
-            appendCrlf = prefs.getBoolean(KEY_APPEND_CRLF, false),
+            lineEnding = when {
+                prefs.getBoolean(KEY_APPEND_CRLF, false) -> LineEnding.CRLF
+                prefs.getBoolean(KEY_APPEND_LF, false) -> LineEnding.LF
+                else -> LineEnding.NONE
+            },
             hexMode = prefs.getBoolean(KEY_HEX_MODE, false),
             sortByRssi = prefs.getBoolean(KEY_SORT_BY_RSSI, true),
             filterUnknownDevices = prefs.getBoolean(KEY_FILTER_UNKNOWN_DEVICES, false),
@@ -47,8 +53,17 @@ class AppSettingsManager(context: Context) {
     }
 
     fun updateAppendCrlf(value: Boolean) {
-        settings = settings.copy(appendCrlf = value)
-        prefs.edit { putBoolean(KEY_APPEND_CRLF, value) }
+        if (value || settings.appendCrlf) {
+            updateLineEnding(if (value) LineEnding.CRLF else LineEnding.NONE)
+        }
+    }
+
+    fun updateLineEnding(value: LineEnding) {
+        settings = settings.copy(lineEnding = value)
+        prefs.edit {
+            putBoolean(KEY_APPEND_CRLF, value == LineEnding.CRLF)
+            putBoolean(KEY_APPEND_LF, value == LineEnding.LF)
+        }
     }
 
     fun updateHexMode(value: Boolean) {
@@ -85,6 +100,7 @@ class AppSettingsManager(context: Context) {
         private const val PREFS_NAME = "wire_fstm_settings"
         private const val KEY_AUTO_CHECKSUM = "key_auto_checksum"
         private const val KEY_APPEND_CRLF = "key_append_crlf"
+        private const val KEY_APPEND_LF = "key_append_lf"
         private const val KEY_HEX_MODE = "key_hex_mode"
         private const val KEY_SORT_BY_RSSI = "key_sort_by_rssi"
         private const val KEY_FILTER_UNKNOWN_DEVICES = "key_filter_unknown_devices"

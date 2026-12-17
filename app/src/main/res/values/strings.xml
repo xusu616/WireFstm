@@ -24,8 +24,11 @@
     <string name="control_title">指令控制</string>
     <string name="no_device_connected">未连接设备</string>
     <string name="quick_commands">快捷指令</string>
-    <string name="custom_command">自定义指令</string>
-    <string name="command_hint">输入指令…</string>
+    <string name="command_hint">输入自定义指令…</string>
+    <string name="quick_edit">编辑</string>
+    <string name="quick_edit_done">完成</string>
+    <string name="quick_interval">长按发送间隔（ms）</string>
+    <string name="quick_interval_error">请输入大于 0 的整数</string>
     <string name="auto_checksum">自动校验和</string>
     <string name="auto_checksum_desc">发送时自动在数据末尾追加低 8 位累加校验和</string>
     <string name="send">发送</string>
@@ -115,7 +118,9 @@
     <string name="settings_section_protocol">通信与协议</string>
     <string name="settings_auto_checksum">自动校验和</string>
     <string name="settings_auto_checksum_desc">发送数据末尾追加低 8 位累加和</string>
-    <string name="settings_append_crlf">自动追加换行 (\\r\\n)</string>
+    <string name="settings_append_crlf">自动追加 CRLF</string>
+    <string name="settings_append_lf">自动追加 LF</string>
+    <string name="settings_append_lf_desc">发送指令末尾自动添加 \\n 换行符</string>
     <string name="settings_append_crlf_desc">发送指令末尾自动添加 \\r\\n 换行符</string>
     <string name="settings_hex_mode">HEX 十六进制模式</string>
     <string name="settings_hex_mode_desc">以十六进制字节格式收发与展示原始数据</string>

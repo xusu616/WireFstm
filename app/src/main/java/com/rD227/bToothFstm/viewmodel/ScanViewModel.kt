@@ -21,6 +21,8 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.rD227.bToothFstm.data.AppSettingsState
+import com.rD227.bToothFstm.data.QuickCommand
 import com.rD227.bToothFstm.data.ConnectionPhase
 import com.rD227.bToothFstm.data.ConnectionType
 import com.rD227.bToothFstm.data.ConnectionUiState
@@ -43,6 +45,7 @@ import com.rD227.bToothFstm.data.frameCommand
 import com.rD227.bToothFstm.data.LineEnding
 import com.rD227.bToothFstm.data.plainTextPayload
 import com.rD227.bToothFstm.data.resolveDeviceType
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -403,6 +406,26 @@ class ScanViewModel @JvmOverloads constructor(
         hexMode: Boolean = false,
         onComplete: (SendResult) -> Unit = {}
     ): Long = sendPayload(text, frameCommand(text, addChecksum, appendCrlf, hexMode), onComplete)
+
+    fun sendCommand(
+        text: String,
+        settings: AppSettingsState,
+        onComplete: (SendResult) -> Unit = {}
+    ): Long {
+        val payload = frameCommand(text, settings.autoChecksum, settings.lineEnding, settings.hexMode)
+        return sendPayload(text, payload, onComplete)
+    }
+
+    suspend fun repeatCommand(command: QuickCommand, settings: AppSettingsState) {
+        val generation = connectionGeneration
+        while (generation == connectionGeneration && connectionState.phase == ConnectionPhase.CONNECTED) {
+            // Wait for both the interval and the write, so slow links can't build up a backlog.
+            val result = CompletableDeferred<SendResult>()
+            sendCommand(command.command, settings) { result.complete(it) }
+            delay(command.repeatIntervalMs)
+            if (result.await() is SendResult.Failed) return
+        }
+    }
 
     /** One-shot echo test: deliberately bypasses HEX/checksum/business framing settings. */
     fun sendPlainText(text: String, lineEnding: LineEnding, onComplete: (SendResult) -> Unit = {}): Long =

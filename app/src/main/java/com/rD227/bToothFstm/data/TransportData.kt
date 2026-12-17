@@ -125,6 +125,13 @@ fun frameCommand(
     addChecksum: Boolean = false,
     appendCrlf: Boolean = true,
     hexMode: Boolean = false
+): ByteArray = frameCommand(text, addChecksum, if (appendCrlf) LineEnding.CRLF else LineEnding.NONE, hexMode)
+
+fun frameCommand(
+    text: String,
+    addChecksum: Boolean = false,
+    lineEnding: LineEnding,
+    hexMode: Boolean = false
 ): ByteArray {
     val trimmed = text.trimEnd('\r', '\n')
     val data = if (hexMode) {
@@ -135,7 +142,7 @@ fun frameCommand(
         trimmed.toByteArray(Charsets.UTF_8)
     }
     val withChecksum = if (addChecksum) appendChecksum(data) else data
-    return if (appendCrlf) withChecksum + "\r\n".toByteArray(Charsets.UTF_8) else withChecksum
+    return if (lineEnding == LineEnding.NONE) withChecksum else withChecksum + lineEnding.suffix.toByteArray()
 }
 
 /** Parses a hex string such as "12 AB 45" or "0x12 0xAB 0x45" into bytes, or null if not valid hex. */

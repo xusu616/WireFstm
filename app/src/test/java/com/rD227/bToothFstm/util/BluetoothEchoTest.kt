@@ -8,6 +8,10 @@ import android.os.Looper
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.click
+import androidx.compose.ui.geometry.Offset
+import kotlinx.coroutines.delay
 import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import com.rD227.bToothFstm.data.AppSettingsManager
@@ -19,7 +23,8 @@ import com.rD227.bToothFstm.data.LogDirection
 import com.rD227.bToothFstm.data.ScanData.BleDevice
 import com.rD227.bToothFstm.data.SendResult
 import com.rD227.bToothFstm.data.TransportErrorKind
-import com.rD227.bToothFstm.ui.screens.HelloEchoTest
+import com.rD227.bToothFstm.ui.screens.QuickCommandSection
+import com.rD227.bToothFstm.data.QuickCommand
 import com.rD227.bToothFstm.ui.screens.LogCRLFDisplay
 import com.rD227.bToothFstm.ui.screens.LogScreen
 import com.rD227.bToothFstm.ui.screens.formatLogEntry
@@ -164,7 +169,7 @@ class BluetoothEchoTest {
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
 @LooperMode(LooperMode.Mode.PAUSED)
-class HelloButtonTest {
+class QuickCommandTest {
     @get:Rule val compose = createComposeRule()
     private val fixture = EchoFixture()
 
@@ -172,13 +177,12 @@ class HelloButtonTest {
     fun tearDown() = fixture.close()
 
     @Test
-    fun helloButton_reachesRealViewModelWriterReaderAndLogUi() {
-        // Even persisted HEX/checksum/CRLF settings must not change this dedicated test.
-        AppSettingsManager(fixture.app).apply {
-            updateHexMode(true)
-            updateAutoChecksum(true)
-            updateAppendCrlf(true)
-        }
+    fun quickButton_usesPersistedEndingAndShowsReplyAfterLeavingControlPage() {
+        val settings = AppSettingsManager(fixture.app)
+        settings.updateAppendCrlf(true)
+        settings.updateLineEnding(LineEnding.LF)
+        val restored = AppSettingsManager(fixture.app).settings
+        assertEquals(LineEnding.LF, restored.lineEnding)
         val socket = TestRfcommConnection()
         fixture.connect(socket)
         fixture.awaitConnected()
@@ -187,23 +191,71 @@ class HelloButtonTest {
             if (showLogs.value) {
                 LogScreen()
             } else {
-                HelloEchoTest(connected = true) { fixture.vm.sendPlainText("hello", it) }
+                QuickCommandSection(
+                    commands = listOf(QuickCommand("测试", "hello")),
+                    connected = true,
+                    onSend = { fixture.vm.sendCommand(it, restored) },
+                    onHold = { fixture.vm.repeatCommand(it, restored) },
+                    onEdit = {}
+                )
             }
         }
-        compose.onNodeWithText("hello", useUnmergedTree = true).performClick()
+        compose.onNodeWithText("测试").performTouchInput { click() }
         await { fixture.vm.lastSendResult is SendResult.Sent }
-        assertArrayEquals("hello".toByteArray(), socket.writtenBytes())
-        // Remove the control page before receiving: the ViewModel must own the reader.
+        assertArrayEquals("hello\n".toByteArray(), socket.writtenBytes())
         compose.runOnIdle { showLogs.value = true }
         socket.receive("[STM32] hello\r\n".toByteArray())
         await { LogData.logs.any { it.direction == LogDirection.RECEIVED } }
         compose.onNodeWithText("[STM32] hello\\r\\n", substring = true).assertExists()
-        println("SOFTWARE SIMULATION ONLY — fake socket; no STM32/radio verification")
-        println("BUTTON hello (NONE) -> ScanViewModel.sendPlainText -> ClassicConnectionManager -> OutputStream.write/flush")
-        LogData.logs.forEach { entry ->
-            println("${entry.direction} ${entry.type} ${entry.address} ${formatLogEntry(entry, LogCRLFDisplay.ESCAPED)}")
+    }
+
+    @Test
+    fun holdStopsOnReleaseOrDragOutAndEditDoesNotSend() {
+        var singles = 0
+        var repeats = 0
+        var edits = 0
+        compose.setContent {
+            QuickCommandSection(
+                commands = listOf(QuickCommand("LED", "1")),
+                connected = true,
+                onSend = { singles++ },
+                onHold = {
+                    while (true) {
+                        repeats++
+                        delay(it.repeatIntervalMs)
+                    }
+                },
+                onEdit = { edits++ }
+            )
         }
-        println("UI verified after leaving the control page: raw [STM32] hello\\r\\n is present in LogScreen")
+        val button = compose.onNodeWithText("LED")
+        compose.mainClock.autoAdvance = false
+        button.performTouchInput { down(center) }
+        compose.mainClock.advanceTimeBy(850)
+        assertTrue(repeats >= 2)
+        button.performTouchInput { up() }
+        val afterRelease = repeats
+        compose.mainClock.advanceTimeBy(300)
+        assertEquals(afterRelease, repeats)
+        assertEquals(0, singles)
+
+        button.performTouchInput { down(center) }
+        compose.mainClock.advanceTimeBy(850)
+        assertTrue(repeats > afterRelease)
+        button.performTouchInput { moveTo(Offset(-100f, -100f)) }
+        val afterDrag = repeats
+        compose.mainClock.advanceTimeBy(300)
+        button.performTouchInput { up() }
+        assertEquals(afterDrag, repeats)
+        assertEquals(0, singles)
+
+        compose.mainClock.autoAdvance = true
+        compose.onNodeWithText("编辑").performClick()
+        button.performTouchInput { click() }
+        compose.runOnIdle {
+            assertEquals(1, edits)
+            assertEquals(0, singles)
+        }
     }
 }
 

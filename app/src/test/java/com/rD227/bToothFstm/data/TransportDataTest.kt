@@ -15,6 +15,14 @@ class TransportDataTest {
     }
 
     @Test
+    fun lfFollowsChecksumAndReplacesExistingTextEnding() {
+        assertArrayEquals(
+            byteArrayOf(0x01, 0x02, 0x03, 0x0A),
+            frameCommand("01 02\r\n", addChecksum = true, lineEnding = LineEnding.LF, hexMode = true)
+        )
+    }
+
+    @Test
     fun appendChecksum_appendsLowEightBitsOfByteSum() {
         assertArrayEquals(
             byteArrayOf(0x12, 0xAB.toByte(), 0x45, 0x02),

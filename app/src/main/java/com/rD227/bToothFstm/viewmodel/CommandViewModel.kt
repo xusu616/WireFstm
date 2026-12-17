@@ -68,13 +68,16 @@ class CommandViewModel(application: Application) : AndroidViewModel(application)
         put("command", command)
         put("iconName", iconName)
         put("isDestructive", isDestructive)
+        put("repeatIntervalMs", repeatIntervalMs)
     }
 
     private fun commandFromJson(json: JSONObject) = QuickCommand(
         label = json.getString("label"),
         command = json.getString("command"),
         iconName = json.optString("iconName", "Refresh"),
-        isDestructive = json.optBoolean("isDestructive", false)
+        isDestructive = json.optBoolean("isDestructive", false),
+        repeatIntervalMs = json.optLong("repeatIntervalMs").takeIf { it > 0 }
+            ?: QuickCommand.DEFAULT_REPEAT_INTERVAL_MS
     )
 
     private fun defaultCommands() = listOf(

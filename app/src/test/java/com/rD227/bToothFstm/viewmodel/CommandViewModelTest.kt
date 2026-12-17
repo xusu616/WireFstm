@@ -47,6 +47,16 @@ class CommandViewModelTest {
     }
 
     @Test
+    fun existingCommand_defaultsTo100msAndPersistsEdits() {
+        preferences().edit().putString("commands", """[{"label":"灯","command":"1"}]""").commit()
+        val first = CommandViewModel(application)
+        val command = first.quickCommands.single()
+        assertEquals(100L, command.repeatIntervalMs)
+        first.updateQuickCommand(0, command.copy(repeatIntervalMs = 350L))
+        assertEquals(350L, CommandViewModel(application).quickCommands.single().repeatIntervalMs)
+    }
+
+    @Test
     fun corruptJson_recoversDefaultsAndRepairsStorage() {
         preferences().edit().putString("commands", "not-json").commit()
 

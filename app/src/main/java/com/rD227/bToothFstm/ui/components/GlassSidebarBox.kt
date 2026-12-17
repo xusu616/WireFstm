@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.rD227.bToothFstm.R
 import com.rD227.bToothFstm.data.AppSettingsManager
+import com.rD227.bToothFstm.data.LineEnding
 
 val GlassSideMenuWidth: Dp = 285.dp
 
@@ -163,6 +164,14 @@ fun GlassSidebarBox(
                         description = stringResource(R.string.settings_append_crlf_desc),
                         checked = settings.appendCrlf,
                         onCheckedChange = settingsManager::updateAppendCrlf
+                    )
+                    SidebarSwitchItem(
+                        title = stringResource(R.string.settings_append_lf),
+                        description = stringResource(R.string.settings_append_lf_desc),
+                        checked = settings.lineEnding == LineEnding.LF,
+                        onCheckedChange = {
+                            settingsManager.updateLineEnding(if (it) LineEnding.LF else LineEnding.NONE)
+                        }
                     )
                     SidebarSwitchItem(
                         title = stringResource(R.string.settings_hex_mode),
