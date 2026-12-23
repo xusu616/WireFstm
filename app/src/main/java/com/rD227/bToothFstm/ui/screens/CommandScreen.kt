@@ -115,7 +115,6 @@ import com.rD227.bToothFstm.data.SendFailureReason
 import com.rD227.bToothFstm.data.SendResult
 import com.rD227.bToothFstm.data.TransportError
 import com.rD227.bToothFstm.data.TransportErrorKind
-import com.rD227.bToothFstm.data.UuidField
 import com.rD227.bToothFstm.data.UuidUpdateResult
 import com.rD227.bToothFstm.ui.theme.AppTheme
 import com.rD227.bToothFstm.viewmodel.CommandViewModel
@@ -125,7 +124,14 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.UUID
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.FilterChip
+import com.rD227.bToothFstm.data.ConnectionMode
+import com.rD227.bToothFstm.data.STANDARD_SPP_UUID
+import com.rD227.bToothFstm.data.parseTransportUuid
 
 @Composable
 fun getIconByName(name: String): ImageVector = when (name) {
@@ -185,15 +191,19 @@ fun CommandScreen(
         }
     }
 
+    var configuring by rememberSaveable { mutableStateOf(false) }
+    var selectedAddress by rememberSaveable { mutableStateOf<String?>(null) }
+    if (configuring) {
+        ConnectionDialog(scanViewModel, selectedAddress) { configuring = false }
+    }
     CommandScreenContent(
+        settings = settings,
+        sessionId = scanViewModel.sessionId,
         state = CommandScreenUiState(
             connectionState = connectionState,
             targetDevice = targetDevice,
             pairedDevices = scanViewModel.deviceChoices,
             customInput = customInput,
-            bleServiceUuid = scanViewModel.transportConfig.bleServiceUuid.toString(),
-            bleCharUuid = scanViewModel.transportConfig.bleCharacteristicUuid.toString(),
-            sppUuid = scanViewModel.transportConfig.sppUuid.toString(),
             quickCommands = commandViewModel.quickCommands,
             checksumEnabled = autoChecksum,
             autoChecksum = autoChecksum
@@ -216,7 +226,10 @@ fun CommandScreen(
                     permissionLauncher.launch(scanViewModel.scanPermissions)
                 }
             },
-            onUuidChange = scanViewModel::updateTransportConfig,
+            onConfigure = { device ->
+                selectedAddress = device?.address ?: connectionState.address
+                configuring = true
+            },
             onAddCommand = commandViewModel::addQuickCommand,
             onUpdateCommand = commandViewModel::updateQuickCommand,
             onDeleteCommand = commandViewModel::deleteQuickCommand
@@ -234,16 +247,17 @@ fun CommandScreenContent(
     actions: CommandScreenActions,
     modifier: Modifier = Modifier,
     onOpenSettings: () -> Unit = {},
+    settings: AppSettingsState = AppSettingsState(),
+    sessionId: Long = 0L,
     snackbarHost: @Composable () -> Unit = {}
 ) {
     var showDeviceSheet by remember { mutableStateOf(false) }
-    var showUuidDialog by remember { mutableStateOf(false) }
     var editingCommandIndex by remember { mutableStateOf<Int?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
     val operationInProgress = state.connectionState.phase.isOperationInProgress()
     val displayedLogs = LogData.displayedLogs(LogFilter.ALL)
     val timestampFormatter = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()) }
-    val textDisplay = LogCRLFDisplay.CLEAN
+    val textDisplay = if (settings.showCrlf) LogCRLFDisplay.ESCAPED else LogCRLFDisplay.CLEAN
 
     Scaffold(
         topBar = {
@@ -267,7 +281,10 @@ fun CommandScreenContent(
                         )
                     }
                     FilledTonalIconButton(
-                        onClick = { showUuidDialog = true },
+                        onClick = {
+                            actions.onLoadPairedDevices()
+                            actions.onConfigure(null)
+                        },
                         modifier = Modifier.padding(end = 4.dp)
                     ) {
                         Icon(
@@ -314,6 +331,7 @@ fun CommandScreenContent(
             )
             QuickCommandSection(
                 commands = state.quickCommands,
+                sessionId = sessionId,
                 onSend = actions.onQuickSend,
                 connected = state.connectionState.phase == ConnectionPhase.CONNECTED,
                 onHold = actions.onQuickHold,
@@ -342,7 +360,9 @@ fun CommandScreenContent(
                         LogEntryRow(
                             entry = entry,
                             formattedTimestamp = timestampFormatter.format(Date(entry.timestamp)),
-                            textDisplay = textDisplay
+                            textDisplay = textDisplay,
+                            hexMode = settings.hexMode,
+                            showTimestamps = settings.showTimestamps
                         )
                     }
                 }
@@ -355,19 +375,9 @@ fun CommandScreenContent(
             operationInProgress = operationInProgress,
             activeAddress = state.connectionState.address,
             onDismiss = { showDeviceSheet = false },
+            onConfigure = actions.onConfigure,
             onConnect = actions.onConnect
         )
-
-        if (showUuidDialog) {
-            UuidConfigDialog(
-                bleServiceUuid = state.bleServiceUuid,
-                bleCharUuid = state.bleCharUuid,
-                sppUuid = state.sppUuid,
-                onConfirm = actions.onUuidChange,
-                onDismiss = { showUuidDialog = false },
-                onSuccess = { showUuidDialog = false }
-            )
-        }
 
         if (showAddDialog) {
             QuickCommandEditDialog(
@@ -531,6 +541,7 @@ fun DevicesSheet(
     operationInProgress: Boolean,
     activeAddress: String?,
     onDismiss: () -> Unit,
+    onConfigure: (BleDevice) -> Unit = {},
     onConnect: (BleDevice) -> Unit
 ) {
     AnimatedVisibility(
@@ -637,6 +648,9 @@ fun DevicesSheet(
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
                                         }
+                                        IconButton(onClick = { onConfigure(device) }) {
+                                            Icon(Icons.Default.Tune, stringResource(R.string.uuid_settings))
+                                        }
                                         when {
                                             device.isConnected -> Text(
                                                 stringResource(R.string.connected),
@@ -675,7 +689,8 @@ internal fun QuickCommandSection(
     connected: Boolean,
     onSend: (String) -> Unit,
     onHold: suspend (QuickCommand) -> Unit,
-    onEdit: (Int) -> Unit
+    onEdit: (Int) -> Unit,
+    sessionId: Long = 0L
 ) {
     var editing by rememberSaveable { mutableStateOf(false) }
     BackHandler(enabled = editing) { editing = false }
@@ -704,7 +719,7 @@ internal fun QuickCommandSection(
         ) {
             items(commands.size) { index ->
                 val command = commands[index]
-                key(command, editing, connected) {
+                key(command, editing, connected, sessionId) {
                     QuickCommandCard(
                         command = command,
                         editing = editing,
@@ -840,86 +855,97 @@ private fun CustomCommandInput(
 }
 
 @Composable
-private fun UuidConfigDialog(
-    bleServiceUuid: String,
-    bleCharUuid: String,
-    sppUuid: String,
-    onConfirm: (String, String, String) -> UuidUpdateResult,
-    onDismiss: () -> Unit,
-    onSuccess: () -> Unit
-) {
-    var service by remember(bleServiceUuid) { mutableStateOf(bleServiceUuid) }
-    var characteristic by remember(bleCharUuid) { mutableStateOf(bleCharUuid) }
-    var spp by remember(sppUuid) { mutableStateOf(sppUuid) }
-    var authoritativeInvalidField by remember { mutableStateOf<UuidField?>(null) }
-    val serviceInvalid = !service.isValidUuid() || authoritativeInvalidField == UuidField.BLE_SERVICE
-    val characteristicInvalid =
-        !characteristic.isValidUuid() || authoritativeInvalidField == UuidField.BLE_CHARACTERISTIC
-    val sppInvalid = !spp.isValidUuid() || authoritativeInvalidField == UuidField.SPP
-    val canConfirm = !serviceInvalid && !characteristicInvalid && !sppInvalid
+internal fun ConnectionDialog(vm: ScanViewModel, initialAddress: String?, onDismiss: () -> Unit) {
+    val devices = vm.deviceChoices
+    var selected by remember { mutableStateOf(initialAddress ?: devices.firstOrNull()?.address) }
+    val address = selected ?: devices.firstOrNull()?.address
+    val profile = address?.let(vm::profileFor)
+    val config = profile?.config ?: vm.transportConfig
+    var expanded by remember { mutableStateOf(false) }
+    var mode by remember(address) { mutableStateOf(profile?.mode ?: ConnectionMode.AUTO) }
+    var tab by remember(address) { mutableStateOf(mode.type ?: ConnectionType.CLASSIC) }
+    var service by remember(address) { mutableStateOf(config.bleServiceUuid.toString()) }
+    var characteristic by remember(address) { mutableStateOf(config.bleCharacteristicUuid.toString()) }
+    var spp by remember(address) { mutableStateOf(config.sppUuid.toString()) }
+    var custom by remember(address) { mutableStateOf(config.sppUuid != STANDARD_SPP_UUID) }
+    val classic = tab == ConnectionType.CLASSIC
+    val sppValue = if (custom) spp else STANDARD_SPP_UUID.toString()
+    val valid = if (classic) {
+        parseTransportUuid(sppValue) != null
+    } else {
+        parseTransportUuid(service) != null && parseTransportUuid(characteristic) != null
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.uuid_settings)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                UuidField(
-                    value = service,
-                    onValueChange = {
-                        service = it
-                        if (authoritativeInvalidField == UuidField.BLE_SERVICE) {
-                            authoritativeInvalidField = null
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (address != null) {
+                    Box {
+                        TextButton(onClick = { expanded = true }) {
+                            val device = devices.find { it.address == address }
+                            Text(listOfNotNull(device?.name, address).joinToString(" · ") + " ▾")
                         }
-                    },
-                    label = stringResource(R.string.uuid_ble_service),
-                    isError = serviceInvalid
-                )
-                UuidField(
-                    value = characteristic,
-                    onValueChange = {
-                        characteristic = it
-                        if (authoritativeInvalidField == UuidField.BLE_CHARACTERISTIC) {
-                            authoritativeInvalidField = null
+                        DropdownMenu(expanded, { expanded = false }) {
+                            devices.forEach { device ->
+                                DropdownMenuItem(
+                                    text = { Text(device.name + "\n" + device.address) },
+                                    onClick = {
+                                        selected = device.address
+                                        expanded = false
+                                    }
+                                )
+                            }
                         }
-                    },
-                    label = stringResource(R.string.uuid_ble_characteristic),
-                    isError = characteristicInvalid
-                )
-                UuidField(
-                    value = spp,
-                    onValueChange = {
-                        spp = it
-                        if (authoritativeInvalidField == UuidField.SPP) {
-                            authoritativeInvalidField = null
+                    }
+                    ConnectionMode.entries.forEach { option ->
+                        Row(Modifier.fillMaxWidth().clickable {
+                            mode = option
+                            option.type?.let { tab = it }
+                        }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = mode == option, onClick = null)
+                            Text(option.label, Modifier.padding(start = 10.dp))
                         }
-                    },
-                    label = stringResource(R.string.uuid_spp),
-                    isError = sppInvalid
-                )
+                    }
+                } else {
+                    Text("暂无设备，可先设置默认 UUID")
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(classic, { tab = ConnectionType.CLASSIC }, { Text("SPP 服务") })
+                    FilterChip(!classic, { tab = ConnectionType.BLE }, { Text("BLE 服务") })
+                }
+                if (classic) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("自定义 UUID", Modifier.weight(1f))
+                        androidx.compose.material3.Switch(custom, { custom = it })
+                    }
+                    if (custom) {
+                        UuidField(spp, { spp = it }, stringResource(R.string.uuid_spp), !valid)
+                    } else {
+                        Text("标准串口 UUID\n$STANDARD_SPP_UUID", style = MaterialTheme.typography.bodySmall)
+                    }
+                } else {
+                    UuidField(service, { service = it }, stringResource(R.string.uuid_ble_service),
+                        parseTransportUuid(service) == null)
+                    UuidField(characteristic, { characteristic = it }, stringResource(R.string.uuid_ble_characteristic),
+                        parseTransportUuid(characteristic) == null)
+                }
             }
         },
         confirmButton = {
-            TextButton(
-                onClick = {
-                    when (val result = onConfirm(
-                        service.trim(),
-                        characteristic.trim(),
-                        spp.trim()
-                    )) {
-                        is UuidUpdateResult.Success -> onSuccess()
-                        is UuidUpdateResult.Invalid -> authoritativeInvalidField = result.field
-                    }
-                },
-                enabled = canConfirm
-            ) {
-                Text(stringResource(R.string.confirm))
-            }
+            TextButton(enabled = valid, onClick = {
+                val result = if (address != null) {
+                    vm.saveProfile(address, mode, tab, service, characteristic, sppValue)
+                } else if (classic) {
+                    vm.updateTransportConfig(config.bleServiceUuid.toString(), config.bleCharacteristicUuid.toString(), sppValue)
+                } else {
+                    vm.updateTransportConfig(service, characteristic, config.sppUuid.toString())
+                }
+                if (result is UuidUpdateResult.Success) onDismiss()
+            }) { Text(if (classic) "保存方式和 SPP" else "保存方式和 BLE") }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.cancel))
-            }
-        }
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } }
     )
 }
 
@@ -1046,10 +1072,6 @@ private fun QuickCommandEditDialog(
     )
 }
 
-private fun String.isValidUuid(): Boolean = runCatching {
-    UUID.fromString(trim())
-}.isSuccess
-
 private fun ConnectionPhase.isOperationInProgress(): Boolean = this in setOf(
     ConnectionPhase.PAIRING,
     ConnectionPhase.CONNECTING,
@@ -1130,9 +1152,6 @@ private fun CommandScreenNoDevicePreview() {
                 targetDevice = null,
                 pairedDevices = emptyList(),
                 customInput = "",
-                bleServiceUuid = "0000ffe0-0000-1000-8000-00805f9b34fb",
-                bleCharUuid = "0000ffe1-0000-1000-8000-00805f9b34fb",
-                sppUuid = "00001101-0000-1000-8000-00805f9b34fb",
                 quickCommands = listOf(
                     QuickCommand("READ", "READ", "Refresh"),
                     QuickCommand("RESET", "RESET", "Refresh"),
@@ -1146,15 +1165,7 @@ private fun CommandScreenNoDevicePreview() {
                 onConnect = {},
                 onDisconnect = {},
                 onLoadPairedDevices = {},
-                onUuidChange = { service, characteristic, spp ->
-                    UuidUpdateResult.Success(
-                        com.rD227.bToothFstm.data.TransportConfig(
-                            UUID.fromString(service),
-                            UUID.fromString(characteristic),
-                            UUID.fromString(spp)
-                        )
-                    )
-                },
+                onConfigure = {},
                 onAddCommand = {},
                 onUpdateCommand = { _, _ -> },
                 onDeleteCommand = {}

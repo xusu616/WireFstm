@@ -18,7 +18,8 @@ data class AppSettingsState(
     val filterUnknownDevices: Boolean = false,
     val showCrlf: Boolean = false,
     val autoScrollLogs: Boolean = true,
-    val showTimestamps: Boolean = true
+    val showTimestamps: Boolean = true,
+    val recordLocalLogs: Boolean = true
 ) {
     val appendCrlf: Boolean get() = lineEnding == LineEnding.CRLF
 }
@@ -43,7 +44,8 @@ class AppSettingsManager(context: Context) {
             filterUnknownDevices = prefs.getBoolean(KEY_FILTER_UNKNOWN_DEVICES, false),
             showCrlf = prefs.getBoolean(KEY_SHOW_CRLF, false),
             autoScrollLogs = prefs.getBoolean(KEY_AUTO_SCROLL_LOGS, true),
-            showTimestamps = prefs.getBoolean(KEY_SHOW_TIMESTAMPS, true)
+            showTimestamps = prefs.getBoolean(KEY_SHOW_TIMESTAMPS, true),
+            recordLocalLogs = prefs.getBoolean(KEY_LOCAL_LOGS, true)
         )
     }
 
@@ -81,6 +83,11 @@ class AppSettingsManager(context: Context) {
         prefs.edit { putBoolean(KEY_FILTER_UNKNOWN_DEVICES, value) }
     }
 
+    fun updateLocalLogs(value: Boolean) {
+        settings = settings.copy(recordLocalLogs = value)
+        prefs.edit { putBoolean(KEY_LOCAL_LOGS, value) }
+    }
+
     fun updateShowCrlf(value: Boolean) {
         settings = settings.copy(showCrlf = value)
         prefs.edit { putBoolean(KEY_SHOW_CRLF, value) }
@@ -104,6 +111,7 @@ class AppSettingsManager(context: Context) {
         private const val KEY_HEX_MODE = "key_hex_mode"
         private const val KEY_SORT_BY_RSSI = "key_sort_by_rssi"
         private const val KEY_FILTER_UNKNOWN_DEVICES = "key_filter_unknown_devices"
+        private const val KEY_LOCAL_LOGS = "record_local_logs"
         private const val KEY_SHOW_CRLF = "key_show_crlf"
         private const val KEY_AUTO_SCROLL_LOGS = "key_auto_scroll_logs"
         private const val KEY_SHOW_TIMESTAMPS = "key_show_timestamps"

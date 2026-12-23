@@ -6,8 +6,9 @@ import java.util.concurrent.atomic.AtomicLong
 enum class LogFilter { ALL, SENT, RECEIVED }
 
 
-//It is a global object for trans LogData between the CommandScreen and the LogScreen.
 object LogData {
+    var recordLocalLogs = true
+    private const val MAX_LINE_BYTES = 4096
     private const val MAX_LOG_ENTRIES = 500
 
     private val nextLogId = AtomicLong(0L)
@@ -29,6 +30,7 @@ object LogData {
         bytes: ByteArray? = null,
         requestId: Long? = null
     ) {
+        if (!recordLocalLogs && (direction == LogDirection.REQUEST || direction == LogDirection.EVENT)) return
         if (text.isEmpty() && bytes?.isNotEmpty() != true) return
         _logs.add(
             LogEntry(
@@ -44,9 +46,23 @@ object LogData {
             )
         )
         while (_logs.size > MAX_LOG_ENTRIES) _logs.removeAt(0)
-        val entry = _logs.last()
-        android.util.Log.d("BluetoothTransport", "${entry.direction} ${entry.type} ${entry.address}" +
-            " request=${entry.requestId} bytes=${entry.byteCount} HEX=${entry.hex} TEXT=${entry.text}")
+    }
+
+    // Replace only the unfinished row owned by this session. A clear or eviction starts a new row.
+    fun appendSppFragment(previousId: Long?, address: String, text: String, bytes: ByteArray): Long? {
+        val index = if (previousId == null) -1 else _logs.indexOfLast { it.id == previousId }
+        val previous = _logs.getOrNull(index)
+        val row = if (previous != null && requireNotNull(previous.byteCount) + bytes.size <= MAX_LINE_BYTES) {
+            previous.copy(
+                text = previous.text + text,
+                byteCount = previous.byteCount + bytes.size,
+                hex = previous.hex + " " + bytes.toHex()
+            ).also { _logs[index] = it }
+        } else {
+            appendLog(LogDirection.RECEIVED, text, ConnectionType.CLASSIC, address, bytes)
+            _logs.last()
+        }
+        return row.id.takeUnless { bytes.last() == 0x0a.toByte() }
     }
 
     fun clearLogs() {

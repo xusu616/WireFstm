@@ -1,7 +1,23 @@
 package com.rD227.bToothFstm.ui.screens
 
 import android.content.res.Configuration
-import android.text.style.BackgroundColorSpan
+import android.widget.Toast
+import android.content.ClipData
+import android.content.ClipboardManager
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.IOException
+import java.io.Writer
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -87,11 +103,7 @@ import java.util.Locale
 
 enum class LogCRLFDisplay { CLEAN, ESCAPED }
 
-fun formatLogText(text: String, display: LogCRLFDisplay, hexMode: Boolean = false): String {
-    if (hexMode) {
-        val bytes = text.toByteArray(Charsets.UTF_8)
-        return bytes.joinToString(" ") { "%02X".format(it) }
-    }
+fun formatLogText(text: String, display: LogCRLFDisplay): String {
     return when (display) {
         LogCRLFDisplay.CLEAN -> text.trimEnd('\r', '\n')
         LogCRLFDisplay.ESCAPED -> buildString {
@@ -112,15 +124,60 @@ fun formatLogText(text: String, display: LogCRLFDisplay, hexMode: Boolean = fals
 }
 
 fun formatLogEntry(entry: LogEntry, display: LogCRLFDisplay, hexMode: Boolean = false): String {
-    // Never reconstruct raw bytes from decoded text: partial/invalid UTF-8 is lossy.
-    if (entry.hex == null) return formatLogText(entry.text, display, hexMode = false)
-    val text = "UTF-8=\"${formatLogText(entry.text, LogCRLFDisplay.ESCAPED)}\""
-    val hex = "HEX=${entry.hex}"
-    return buildString {
-        append("${entry.byteCount} B")
-        entry.requestId?.let { append(" · request=$it") }
-        append('\n')
-        append(if (hexMode) "$hex\n$text" else "$text\n$hex")
+    return if (hexMode && entry.hex != null) entry.hex else formatLogText(entry.text, display)
+}
+
+private val LogDirection.label: String
+    get() = when (this) {
+        LogDirection.REQUEST -> "请求发送"
+        LogDirection.SENT -> "本地写入成功"
+        LogDirection.RECEIVED -> "来自设备"
+        LogDirection.EVENT -> "本地诊断"
+    }
+
+internal fun writeLogText(writer: Writer, entries: List<LogEntry>, display: LogCRLFDisplay, hexMode: Boolean) {
+    val dates = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.ROOT)
+    for (entry in entries) {
+        val transport = if (entry.type == ConnectionType.BLE) "BLE" else "SPP"
+        writer.appendLine("[${dates.format(Date(entry.timestamp))}] [${entry.direction.label}] $transport ${entry.address}")
+        writer.appendLine(formatLogEntry(entry, display, hexMode))
+    }
+}
+
+@Composable
+private fun ExportLogsButton(entries: List<LogEntry>, display: LogCRLFDisplay, hexMode: Boolean) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var pending by remember { mutableStateOf<List<LogEntry>>(emptyList()) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        val snapshot = pending
+        pending = emptyList()
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (snapshot.isEmpty()) {
+            Toast.makeText(context, "日志已失效，请重新导出", Toast.LENGTH_SHORT).show()
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            val message = try {
+                withContext(Dispatchers.IO) {
+                    val stream = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("无法打开目标文件")
+                    stream.bufferedWriter(Charsets.UTF_8).use { writeLogText(it, snapshot, display, hexMode) }
+                }
+                "已导出 ${snapshot.size} 条日志"
+            } catch (error: IOException) {
+                "导出失败：${error.localizedMessage}"
+            } catch (error: SecurityException) {
+                "无法写入所选位置"
+            }
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+        }
+    }
+    IconButton(enabled = entries.isNotEmpty(), onClick = {
+        pending = entries.toList()
+        val date = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date())
+        launcher.launch("WireFstm-$date.txt")
+    }) {
+        Icon(Icons.Default.FileDownload, contentDescription = "导出当前日志为 TXT")
     }
 }
 
@@ -131,7 +188,7 @@ fun LogScreen(
     onOpenSettings: () -> Unit = {},
     isSettingsOpen: Boolean = false
 ) {
-    var filter by remember { mutableStateOf(LogFilter.ALL) }
+    var filter by rememberSaveable { mutableStateOf(LogFilter.ALL) }
     val textDisplay = if (settings.showCrlf) LogCRLFDisplay.ESCAPED else LogCRLFDisplay.CLEAN
     LogScreenContent(
         modifier = modifier,
@@ -182,13 +239,26 @@ fun LogScreenContent(
     isSettingsOpen: Boolean = false
 ) {
     val displayedLogs = LogData.displayedLogs(filter)
+    val context = LocalContext.current
+    var selected by remember(filter) { mutableStateOf(emptySet<Long>()) }
+    val chosen = displayedLogs.filter { it.id in selected }
+    val selecting = chosen.isNotEmpty()
+    BackHandler(selecting) { selected = emptySet() }
+    fun copy(entries: List<LogEntry>) {
+        val text = entries.joinToString("\n") { formatLogEntry(it, textDisplay, settings.hexMode) }
+        context.getSystemService(ClipboardManager::class.java)
+            .setPrimaryClip(ClipData.newPlainText("WireFstm", text))
+        if (android.os.Build.VERSION.SDK_INT < 33) {
+            Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
+        }
+    }
     val timestampFormatter = remember {
         SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
     }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(displayedLogs.lastOrNull()?.id, settings.autoScrollLogs) {
-        if (settings.autoScrollLogs && displayedLogs.isNotEmpty()) {
+    LaunchedEffect(displayedLogs.lastOrNull()?.id, settings.autoScrollLogs, selecting) {
+        if (!selecting && settings.autoScrollLogs && displayedLogs.isNotEmpty()) {
             listState.animateScrollToItem(displayedLogs.size - 1)
         }
     }
@@ -204,13 +274,22 @@ fun LogScreenContent(
                 TopAppBar(
                     title = {
                         Text(
-                            text = stringResource(R.string.log_title),
+                            text = if (selecting) "已选 ${chosen.size} 条" else stringResource(R.string.log_title),
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.SemiBold
                         )
                     },
                     actions = {
-                        IconButton(onClick = onClear, enabled = LogData.logs.isNotEmpty()) {
+                        if (selecting) {
+                            IconButton(onClick = { selected = emptySet() }) {
+                                Icon(Icons.Default.Close, "取消选择")
+                            }
+                            IconButton(onClick = { copy(chosen) }) {
+                                Icon(Icons.Default.ContentCopy, "复制所选消息")
+                            }
+                        }
+                        ExportLogsButton(if (selecting) chosen else displayedLogs, textDisplay, settings.hexMode)
+                        if (!selecting) IconButton(onClick = onClear, enabled = LogData.logs.isNotEmpty()) {
                             Icon(
                                 Icons.Default.DeleteOutline,
                                 contentDescription = stringResource(R.string.log_clear),
@@ -248,7 +327,17 @@ fun LogScreenContent(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(displayedLogs, key = { it.id }) { entry ->
+                            val picked = entry.id in selected
                             LogEntryRow(
+                                modifier = Modifier
+                                    .background(if (picked) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                                        RoundedCornerShape(12.dp))
+                                    .combinedClickable(
+                                        onLongClickLabel = "复制此条消息",
+                                        onLongClick = { copy(listOf(entry)) },
+                                        onClickLabel = if (picked) "取消选中" else "选中消息",
+                                        onClick = { selected = if (picked) selected - entry.id else selected + entry.id }
+                                    ).padding(vertical = 4.dp),
                                 entry = entry,
                                 formattedTimestamp = timestampFormatter.format(Date(entry.timestamp)),
                                 textDisplay = textDisplay,
@@ -297,51 +386,17 @@ private fun LogFilterRow(
 }
 
 @Composable
-private fun LogTextDisplayRow(
-    textDisplay: LogCRLFDisplay,
-    onTextDisplayChange: (LogCRLFDisplay) -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        LogCRLFDisplay.entries.forEach { candidate ->
-            FilterChip(
-                selected = textDisplay == candidate,
-                onClick = { onTextDisplayChange(candidate) },
-                label = {
-                    Text(
-                        stringResource(
-                            if (candidate == LogCRLFDisplay.CLEAN) {
-                                R.string.log_display_clean
-                            } else {
-                                R.string.log_display_escaped
-                            }
-                        )
-                    )
-                },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-            )
-        }
-    }
-}
-
-@Composable
 fun LogEntryRow(
     entry: LogEntry,
     formattedTimestamp: String,
     textDisplay: LogCRLFDisplay,
     showTimestamps: Boolean = true,
-    hexMode: Boolean = false
+    hexMode: Boolean = false,
+    modifier: Modifier = Modifier
 ) {
     val isSent = entry.direction == LogDirection.SENT || entry.direction == LogDirection.REQUEST
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.Top
     ) {
         Surface(
@@ -379,14 +434,7 @@ fun LogEntryRow(
             ) {
                 Text(
                     text = buildString {
-                        append(
-                            when (entry.direction) {
-                                LogDirection.REQUEST -> "请求发送"
-                                LogDirection.SENT -> "本地写入成功"
-                                LogDirection.RECEIVED -> "原始接收"
-                                LogDirection.EVENT -> "连接诊断"
-                            }
-                        )
+                        append(entry.direction.label)
                         append(" · ")
                         append(
                             stringResource(
@@ -400,6 +448,7 @@ fun LogEntryRow(
                         append(" · ")
                         append(entry.address)
                     },
+                    modifier = Modifier.weight(1f),
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = if (isSent) {

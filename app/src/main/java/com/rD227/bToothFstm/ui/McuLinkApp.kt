@@ -33,6 +33,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import com.rD227.bToothFstm.data.LogData
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -94,6 +96,9 @@ fun McuLinkApp() {
     val commandViewModel: CommandViewModel = viewModel()
     val settingsManager = rememberAppSettingsManager()
     val settings = settingsManager.settings
+    SideEffect {
+        LogData.recordLocalLogs = settings.recordLocalLogs
+    }
 
     // 同步设置至扫描状态
     LaunchedEffect(settings.sortByRssi, settings.filterUnknownDevices) {

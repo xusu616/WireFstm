@@ -48,8 +48,6 @@
     <string name="log_sent">发送</string>
     <string name="log_received">接收</string>
     <string name="log_filter_all">全部</string>
-    <string name="log_display_clean">隐藏行尾</string>
-    <string name="log_display_escaped">显示转义</string>
     <string name="log_crlf_switch">Show CRLF</string>
 
     <!-- Common -->
@@ -75,7 +73,7 @@
     <string name="select_device">选择设备</string>
 
     <!-- UUID configuration -->
-    <string name="uuid_settings">UUID 配置</string>
+    <string name="uuid_settings">连接方式与 UUID</string>
     <string name="uuid_ble_service">BLE Service UUID</string>
     <string name="uuid_ble_characteristic">BLE Characteristic UUID</string>
     <string name="uuid_spp">SPP UUID（经典蓝牙）</string>
@@ -100,7 +98,7 @@
     <string name="error_service_not_found">未找到 BLE 服务</string>
     <string name="error_characteristic_unavailable">BLE 特征不可用</string>
     <string name="error_notification_setup">通知启用失败</string>
-    <string name="error_setup_timeout">BLE 初始化超时</string>
+    <string name="error_setup_timeout">连接初始化超时</string>
     <string name="error_remote_disconnected">设备已断开</string>
     <string name="error_write_failed">通信写入失败</string>
 
@@ -135,7 +133,7 @@
 
     <string name="settings_section_log">日志与显示</string>
     <string name="settings_show_crlf">转义显示换行符</string>
-    <string name="settings_show_crlf_desc">切换普通文本的转义显示；原始字节日志始终保留 HEX 和转义文本</string>
+    <string name="settings_show_crlf_desc">在文本日志中显示回车、换行等控制字符的转义形式</string>
     <string name="settings_auto_scroll">新日志自动滚屏</string>
     <string name="settings_auto_scroll_desc">仅控制日志滚动，不影响后台接收和日志记录</string>
     <string name="settings_show_timestamps">显示毫秒时间戳</string>

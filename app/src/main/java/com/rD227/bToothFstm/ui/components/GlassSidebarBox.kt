@@ -210,6 +210,12 @@ fun GlassSidebarBox(
                     // 3. 日志与界面设置组
                     SectionHeader(title = stringResource(R.string.settings_section_log))
                     SidebarSwitchItem(
+                        title = "记录本地请求与诊断",
+                        description = "关闭后只记录实际写入和接收的数据",
+                        checked = settings.recordLocalLogs,
+                        onCheckedChange = settingsManager::updateLocalLogs
+                    )
+                    SidebarSwitchItem(
                         title = stringResource(R.string.settings_show_crlf),
                         description = stringResource(R.string.settings_show_crlf_desc),
                         checked = settings.showCrlf,

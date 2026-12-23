@@ -520,7 +520,7 @@ class BleConnectionManager(
         }
         val started = try {
             event(gatt.device.address, "WRITE_BEGIN request=${active.pending.requestId} char=${characteristic.uuid}" +
-                " writeType=$writeType chunk=${active.chunkIndex} bytes=${chunk.size} HEX=${chunk.toHex()}")
+                " writeType=$writeType chunk=${active.chunkIndex} bytes=${chunk.size}")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val result = gatt.writeCharacteristic(characteristic, chunk, writeType)
                 event(gatt.device.address, "WRITE_SUBMIT result=$result")

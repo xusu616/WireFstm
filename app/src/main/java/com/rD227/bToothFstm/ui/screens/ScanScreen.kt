@@ -50,6 +50,11 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.material3.IconButton
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -87,7 +92,10 @@ fun ScanScreen(
         scanViewModel.onPermissionResult(result.values.all { it })
     }
 
+    var configuring by remember { mutableStateOf<String?>(null) }
+    configuring?.let { address -> ConnectionDialog(scanViewModel, address) { configuring = null } }
     ScanScreenContent(
+        onConfigure = { configuring = it.address },
         modifier = modifier,
         isScanning = scanViewModel.isScanning,
         devices = scanViewModel.getFilteredAndSortedDevices(settings.sortByRssi, settings.filterUnknownDevices),
@@ -117,6 +125,7 @@ fun ScanScreenContent(
     onToggleScan: () -> Unit,
     onConnect: (BleDevice) -> Unit,
     onDisconnect: () -> Unit,
+    onConfigure: (BleDevice) -> Unit = {},
     onOpenSettings: () -> Unit = {}
 ) {
     Scaffold(
@@ -168,6 +177,7 @@ fun ScanScreenContent(
                     DeviceCard(
                         device = device,
                         connectionState = connectionState,
+                        onConfigure = { onConfigure(device) },
                         onConnect = { onConnect(device) },
                         onDisconnect = onDisconnect
                     )
@@ -368,6 +378,7 @@ fun Modifier.sweepEffect(active: Boolean): Modifier {
 private fun DeviceCard(
     device: BleDevice,
     connectionState: ConnectionUiState,
+    onConfigure: () -> Unit,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit
 ) {
@@ -456,6 +467,9 @@ private fun DeviceCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+            }
+            IconButton(onClick = onConfigure) {
+                Icon(Icons.Default.Tune, stringResource(R.string.uuid_settings))
             }
             when {
                 isTarget && isBusy -> CircularProgressIndicator(

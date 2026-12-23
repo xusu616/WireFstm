@@ -20,6 +20,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.io.InputStream
@@ -54,8 +55,6 @@ class ClassicConnectionManager(
     private var classicConnectJob: Job? = null
     private var classicWriterJob: Job? = null
     private var classicReaderJob: Job? = null
-    private var classicSendTimeoutJob: Job? = null
-    private var classicSendTimedOut = false
     private var classicDecoder: Utf8StreamDecoder? = null
 
     @JvmOverloads
@@ -166,9 +165,8 @@ class ClassicConnectionManager(
     }
 
     fun close() {
-        classicSocket?.let { event(it.address, "CLOSE session=$activeGeneration cancel IO; close socket to unblock read/write") }
         activeGeneration++
-        classicSendChannel?.close()
+        classicSendChannel?.cancel()
         classicSendChannel = null
         classicConnectJob?.cancel()
         classicConnectJob = null
@@ -176,8 +174,6 @@ class ClassicConnectionManager(
         classicWriterJob = null
         classicReaderJob?.cancel()
         classicReaderJob = null
-        cancelSendTimeout()
-        classicSendTimedOut = false
         val socket = classicSocket
         classicSocket = null
         safeCloseSocket(socket)
@@ -211,61 +207,41 @@ class ClassicConnectionManager(
             try {
                 for (pending in channel) {
                     val writable = withContext(Dispatchers.Main.immediate) {
-                        val current = generation == activeGeneration && classicSocket === socket &&
+                        generation == activeGeneration && classicSocket === socket &&
                             pending.address == address && isPending(pending.requestId)
-                        if (current) {
-                            event(address, "WRITE_BEGIN session=$generation request=${pending.requestId} bytes=${pending.payload.size}")
-                            startSendTimeout(socket, generation)
-                        }
-                        current
                     }
                     if (!writable) continue
-                    output.write(pending.payload)
-                    output.flush()
-                    withContext(Dispatchers.Main.immediate) {
-                        if (classicSendTimedOut) {
-                            fail(
-                                generation,
-                                TransportError(TransportErrorKind.WRITE_TIMEOUT, "Classic write timed out")
-                            )
-                            return@withContext
+                    // A child of this writer owns exactly one write. No shared timer across sockets.
+                    val deadline = launch(Dispatchers.Main.immediate) {
+                        delay(CLASSIC_SEND_TIMEOUT_MS)
+                        if (generation == activeGeneration && classicSocket === socket && isPending(pending.requestId)) {
+                            fail(generation, TransportError(TransportErrorKind.WRITE_TIMEOUT,
+                                "SPP write/flush exceeded ${CLASSIC_SEND_TIMEOUT_MS}ms request=${pending.requestId}"))
                         }
-                        cancelSendTimeout()
-                        if (generation == activeGeneration && isPending(pending.requestId)) {
+                    }
+                    try {
+                        output.write(pending.payload)
+                        output.flush()
+                    } finally {
+                        deadline.cancel()
+                    }
+                    withContext(Dispatchers.Main.immediate) {
+                        if (generation == activeGeneration && classicSocket === socket && isPending(pending.requestId)) {
                             onLog(LogDirection.SENT, pending.payload.toString(Charsets.UTF_8),
                                 ConnectionType.CLASSIC, address, pending.payload, pending.requestId)
                             onSendComplete(pending, SendResult.Sent(pending.requestId))
                         }
                     }
                 }
-            } catch (error: CancellationException) {
-                throw error
             } catch (error: SecurityException) {
                 withContext(Dispatchers.Main.immediate) {
-                    cancelSendTimeout()
-                    if (generation == activeGeneration) {
-                        fail(
-                            generation,
-                            TransportError(
-                                TransportErrorKind.SECURITY_ERROR,
-                                "SPP write permission denied: ${error.message}", error
-                            )
-                        )
-                    }
+                    fail(generation, TransportError(TransportErrorKind.SECURITY_ERROR,
+                        "SPP write permission denied: ${error.message}", error))
                 }
             } catch (error: IOException) {
                 withContext(Dispatchers.Main.immediate) {
-                    val timedOut = classicSendTimedOut
-                    cancelSendTimeout()
-                    if (generation == activeGeneration) {
-                        fail(
-                            generation,
-                            TransportError(
-                                if (timedOut) TransportErrorKind.WRITE_TIMEOUT else TransportErrorKind.WRITE_FAILED,
-                                "SPP write failed: ${error.message}", error
-                            )
-                        )
-                    }
+                    fail(generation, TransportError(TransportErrorKind.WRITE_FAILED,
+                        "SPP write failed: ${error.message}", error))
                 }
             }
         }
@@ -276,7 +252,7 @@ class ClassicConnectionManager(
                 withContext(Dispatchers.Main.immediate) {
                     if (generation == activeGeneration) event(address, "RX_LOOP_STARTED session=$generation independent=IO")
                 }
-                while (true) {
+                while (isActive) {
                     val count = input.read(buffer)
                     if (count < 0) {
                         withContext(Dispatchers.Main.immediate) {
@@ -285,7 +261,7 @@ class ClassicConnectionManager(
                                     generation,
                                     TransportError(
                                         TransportErrorKind.REMOTE_DISCONNECTED,
-                                        "Classic device closed the connection"
+                                        "SPP read returned EOF"
                                     )
                                 )
                             }
@@ -293,12 +269,19 @@ class ClassicConnectionManager(
                         return@launch
                     }
                     if (count == 0) continue
-                    val copy = buffer.copyOf(count)
+                    // The reader waits for this block, so the buffer cannot be overwritten here.
                     withContext(Dispatchers.Main.immediate) {
                         if (generation == activeGeneration) {
-                            val text = decoder.decode(copy)
-                            // Log every read, including incomplete UTF-8 sequences and control bytes.
-                            onLog(LogDirection.RECEIVED, text, ConnectionType.CLASSIC, address, copy, null)
+                            // RFCOMM read boundaries are arbitrary. Keep the LF byte (and any CR)
+                            // with its line, and publish an unterminated fragment immediately.
+                            var start = 0
+                            for (index in 0 until count) {
+                                if (buffer[index] != 0x0a.toByte() && index != count - 1) continue
+                                val fragment = buffer.copyOfRange(start, index + 1)
+                                onLog(LogDirection.RECEIVED, decoder.decode(fragment),
+                                    ConnectionType.CLASSIC, address, fragment, null)
+                                start = index + 1
+                            }
                         }
                     }
                 }
@@ -318,12 +301,11 @@ class ClassicConnectionManager(
                 }
             } catch (error: IOException) {
                 withContext(Dispatchers.Main.immediate) {
-                    val timedOut = classicSendTimedOut
                     if (generation == activeGeneration) {
                         fail(
                             generation,
                             TransportError(
-                                if (timedOut) TransportErrorKind.WRITE_TIMEOUT else TransportErrorKind.IO_ERROR,
+                                TransportErrorKind.IO_ERROR,
                                 "SPP read failed: ${error.message}", error
                             )
                         )
@@ -331,25 +313,6 @@ class ClassicConnectionManager(
                 }
             }
         }
-    }
-
-    private fun startSendTimeout(socket: RfcommConnection, generation: Long) {
-        cancelSendTimeout()
-        classicSendTimedOut = false
-        classicSendTimeoutJob = scope.launch(Dispatchers.Main.immediate) {
-            delay(CLASSIC_SEND_TIMEOUT_MS)
-            if (generation == activeGeneration && classicSocket === socket) {
-                classicSendTimedOut = true
-                classicSendTimeoutJob = null
-                fail(generation, TransportError(TransportErrorKind.WRITE_TIMEOUT,
-                    "SPP write/flush exceeded ${CLASSIC_SEND_TIMEOUT_MS}ms; closing socket"))
-            }
-        }
-    }
-
-    private fun cancelSendTimeout() {
-        classicSendTimeoutJob?.cancel()
-        classicSendTimeoutJob = null
     }
 
     private fun event(address: String, text: String) {

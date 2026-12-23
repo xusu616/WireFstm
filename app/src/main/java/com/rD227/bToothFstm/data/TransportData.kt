@@ -6,6 +6,31 @@ import java.util.UUID
 
 enum class ConnectionType { BLE, CLASSIC }
 
+enum class ConnectionMode(val label: String, val type: ConnectionType?) {
+    AUTO("自动识别", null),
+    SPP("经典蓝牙 SPP", ConnectionType.CLASSIC),
+    BLE("低功耗蓝牙 BLE", ConnectionType.BLE)
+}
+
+val STANDARD_SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb")
+
+data class DeviceProfile(val mode: ConnectionMode, val config: TransportConfig)
+
+fun TransportConfig.matches(other: TransportConfig, type: ConnectionType): Boolean = when (type) {
+    ConnectionType.CLASSIC -> sppUuid == other.sppUuid
+    ConnectionType.BLE -> bleServiceUuid == other.bleServiceUuid &&
+        bleCharacteristicUuid == other.bleCharacteristicUuid
+}
+
+fun parseTransportUuid(text: String?): UUID? {
+    val value = text?.trim() ?: return null
+    return try {
+        UUID.fromString(value).takeIf { it.toString().equals(value, ignoreCase = true) }
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+}
+
 enum class ConnectionPhase {
     DISCONNECTED,
     PAIRING,
@@ -109,14 +134,19 @@ data class PendingSend(
     val onComplete: (SendResult) -> Unit
 )
 
-enum class LineEnding(val suffix: String, val label: String) {
-    NONE("", "无换行"), LF("\n", "LF"), CRLF("\r\n", "CRLF")
+enum class LineEnding(val suffix: String) {
+    NONE(""), LF("\n"), CRLF("\r\n")
 }
 
 fun plainTextPayload(text: String, lineEnding: LineEnding): ByteArray =
     (text + lineEnding.suffix).toByteArray(Charsets.UTF_8)
 
-fun ByteArray.toHex(): String = joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+private val byteHexFormat = HexFormat {
+    upperCase = true
+    bytes.byteSeparator = " "
+}
+
+fun ByteArray.toHex(): String = toHexString(byteHexFormat)
 
 typealias TransportLogSink = (LogDirection, String, ConnectionType, String, ByteArray?, Long?) -> Unit
 

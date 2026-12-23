@@ -15,6 +15,14 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
+import com.rD227.bToothFstm.data.ConnectionMode
+import com.rD227.bToothFstm.data.DeviceProfile
+import com.rD227.bToothFstm.data.STANDARD_SPP_UUID
+import com.rD227.bToothFstm.data.matches
+import com.rD227.bToothFstm.data.parseTransportUuid
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
 import android.util.Log
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -106,7 +114,7 @@ class ScanViewModel @JvmOverloads constructor(
         if (sortRssi) {
             list = list.sortedByDescending { it.rssi }
         }
-        return list
+        return list.map(::withSelectedProtocol)
     }
 
     private val _pairedDevices = mutableStateListOf<BleDevice>()
@@ -118,7 +126,7 @@ class ScanViewModel @JvmOverloads constructor(
         val live = _devices.filterNot { it.isPaired }
         val known = (_pairedDevices + live + previousScan).distinctBy { it.address }
         known.filter { !filterUnknownDevices || it.isPaired || it.name != UNKNOWN_DEVICE_NAME }
-            .map { it.copy(isConnected = it.address == connectedAddress) }
+            .map { withSelectedProtocol(it).copy(isConnected = it.address == connectedAddress) }
     }
 
     var connectionState by mutableStateOf(ConnectionUiState())
@@ -147,10 +155,34 @@ class ScanViewModel @JvmOverloads constructor(
 
     @Volatile
     private var connectionGeneration = 0L
+    val sessionId: Long get() = connectionGeneration
     private var pendingBondAddress: String? = null
     private var pendingBondGeneration = 0L
 
     private var connectionTimeoutJob: Job? = null
+    private var repeatJob: Job? = null
+    private var session: TransportSession? = null
+    private var linkReceiver: BroadcastReceiver? = null
+
+    private fun onConnected(address: String) {
+        connectionTimeoutJob?.cancel()
+        connectionTimeoutJob = null
+        session?.connectedAt = SystemClock.elapsedRealtime()
+        markConnected(address, true)
+    }
+
+    private fun transportLog(
+        direction: LogDirection, text: String, type: ConnectionType, address: String,
+        bytes: ByteArray?, requestId: Long?
+    ) {
+        val current = session ?: return
+        current.record(direction, bytes?.size ?: 0)
+        if (direction == LogDirection.RECEIVED && type == ConnectionType.CLASSIC && bytes != null) {
+            current.partialRowId = LogData.appendSppFragment(current.partialRowId, address, text, bytes)
+        } else {
+            LogData.appendLog(direction, text, type, address, bytes, requestId)
+        }
+    }
 
     private val pendingSends = linkedMapOf<Long, PendingSend>()
     private val nextSendId = AtomicLong(0L)
@@ -159,13 +191,9 @@ class ScanViewModel @JvmOverloads constructor(
         app = app,
         scope = viewModelScope,
         onState = { connectionState = it },
-        onConnected = { address ->
-            connectionTimeoutJob?.cancel()
-            connectionTimeoutJob = null
-            markConnected(address, true)
-        },
+        onConnected = ::onConnected,
         onSendComplete = ::completeSend,
-        onLog = LogData::appendLog,
+        onLog = ::transportLog,
         onFailed = ::failConnection,
     )
 
@@ -173,13 +201,9 @@ class ScanViewModel @JvmOverloads constructor(
         adapter = bluetoothAdapter,
         scope = viewModelScope,
         onState = { connectionState = it },
-        onConnected = { address ->
-            connectionTimeoutJob?.cancel()
-            connectionTimeoutJob = null
-            markConnected(address, true)
-        },
+        onConnected = ::onConnected,
         onSendComplete = ::completeSend,
-        onLog = LogData::appendLog,
+        onLog = ::transportLog,
         isPending = { requestId -> pendingSends.containsKey(requestId) },
         onFailed = ::failConnection,
         socketFactory = classicSocketFactory,
@@ -198,29 +222,79 @@ class ScanViewModel @JvmOverloads constructor(
         }
     }
 
-    fun updateTransportConfig(
-        bleServiceText: String,
-        bleCharacteristicText: String,
-        sppText: String
-    ): UuidUpdateResult {
-        val service = parseUuid(bleServiceText)
-            ?: return UuidUpdateResult.Invalid(UuidField.BLE_SERVICE, bleServiceText)
-        val characteristic = parseUuid(bleCharacteristicText)
-            ?: return UuidUpdateResult.Invalid(UuidField.BLE_CHARACTERISTIC, bleCharacteristicText)
-        val spp = parseUuid(sppText)
-            ?: return UuidUpdateResult.Invalid(UuidField.SPP, sppText)
-        val updated = TransportConfig(service, characteristic, spp)
-        if (updated == transportConfig) return UuidUpdateResult.Success(updated)
-
-        transportConfig = updated
-        preferences.edit {
-            putString(KEY_BLE_SERVICE_UUID, service.toString())
-            putString(KEY_BLE_CHARACTERISTIC_UUID, characteristic.toString())
-            putString(KEY_SPP_UUID, spp.toString())
+    private var profiles by mutableStateOf(buildMap {
+        preferences.all.forEach { (key, value) ->
+            if (!key.startsWith("mode_")) return@forEach
+            val address = key.removePrefix("mode_")
+            val mode = ConnectionMode.entries.find { it.name == value } ?: return@forEach
+            put(address, DeviceProfile(mode, loadTransportConfig("_$address", transportConfig)))
         }
+    })
 
-        if (hasActiveConnection()) disconnectDevice()
+    fun profileFor(address: String): DeviceProfile =
+        profiles[address] ?: DeviceProfile(ConnectionMode.AUTO, transportConfig)
+
+    private fun withSelectedProtocol(device: BleDevice): BleDevice {
+        val type = if (connectionState.address == device.address && hasActiveConnection()) {
+            connectionState.type
+        } else {
+            profiles[device.address]?.mode?.type
+        }
+        return if (type == null) device else device.copy(deviceType = type)
+    }
+
+    fun saveProfile(
+        address: String, mode: ConnectionMode, protocol: ConnectionType,
+        service: String, characteristic: String, spp: String
+    ): UuidUpdateResult {
+        val original = profileFor(address).config
+        val updated = when (protocol) {
+            ConnectionType.CLASSIC -> original.copy(
+                sppUuid = parseTransportUuid(spp) ?: return UuidUpdateResult.Invalid(UuidField.SPP, spp)
+            )
+            ConnectionType.BLE -> original.copy(
+                bleServiceUuid = parseTransportUuid(service) ?: return UuidUpdateResult.Invalid(UuidField.BLE_SERVICE, service),
+                bleCharacteristicUuid = parseTransportUuid(characteristic)
+                    ?: return UuidUpdateResult.Invalid(UuidField.BLE_CHARACTERISTIC, characteristic)
+            )
+        }
+        val profile = DeviceProfile(mode, updated)
+        profiles = profiles + (address to profile)
+        persistConfig(updated, "_$address", mode)
+        if (address == connectionState.address) checkActiveConfig(profile)
         return UuidUpdateResult.Success(updated)
+    }
+
+    // Preserve existing installations' UUIDs as defaults for devices without a profile.
+    fun updateTransportConfig(
+        bleServiceText: String, bleCharacteristicText: String, sppText: String
+    ): UuidUpdateResult {
+        val updated = TransportConfig(
+            parseTransportUuid(bleServiceText) ?: return UuidUpdateResult.Invalid(UuidField.BLE_SERVICE, bleServiceText),
+            parseTransportUuid(bleCharacteristicText) ?: return UuidUpdateResult.Invalid(UuidField.BLE_CHARACTERISTIC, bleCharacteristicText),
+            parseTransportUuid(sppText) ?: return UuidUpdateResult.Invalid(UuidField.SPP, sppText)
+        )
+        transportConfig = updated
+        persistConfig(updated, "", null)
+        connectionState.address?.let { checkActiveConfig(profileFor(it)) }
+        return UuidUpdateResult.Success(updated)
+    }
+
+    private fun persistConfig(config: TransportConfig, suffix: String, mode: ConnectionMode?) {
+        preferences.edit {
+            if (mode != null) putString("mode$suffix", mode.name)
+            putString(KEY_BLE_SERVICE_UUID + suffix, config.bleServiceUuid.toString())
+            putString(KEY_BLE_CHARACTERISTIC_UUID + suffix, config.bleCharacteristicUuid.toString())
+            putString(KEY_SPP_UUID + suffix, config.sppUuid.toString())
+        }
+    }
+
+    private fun checkActiveConfig(profile: DeviceProfile) {
+        val current = session ?: return
+        val type = profile.mode.type ?: current.detectedType
+        if (type != current.type || !current.config.matches(profile.config, current.type)) {
+            disconnect("CONFIG_CHANGED")
+        }
     }
 
     fun onPermissionResult(granted: Boolean) {
@@ -229,9 +303,13 @@ class ScanViewModel @JvmOverloads constructor(
             startScan()
         } else {
             stopScan()
-            disconnectWithError(
-                TransportError(TransportErrorKind.PERMISSION_DENIED, "Bluetooth permission denied")
-            )
+            if (!canConnect && hasActiveConnection()) {
+                failConnection(connectionGeneration, TransportError(
+                    TransportErrorKind.PERMISSION_DENIED, "Bluetooth permission denied"
+                ))
+            } else {
+                setIdleError(TransportErrorKind.PERMISSION_DENIED, "Bluetooth scan permission denied")
+            }
         }
     }
 
@@ -346,11 +424,19 @@ class ScanViewModel @JvmOverloads constructor(
         }
 
         stopScan()
-        val type = device.deviceType
-        val generation = beginConnection(device.address, type)
+        val profile = profileFor(device.address)
+        val detected = _devices.firstOrNull { it.address == device.address }?.deviceType
+            ?: _pairedDevices.firstOrNull { it.address == device.address }?.deviceType
+            ?: previousScan.firstOrNull { it.address == device.address }?.deviceType
+            ?: device.deviceType
+        val type = profile.mode.type ?: detected
+        if (session?.address == device.address && session?.type == type) return
+        val generation = beginConnection(device.address, type, detected, profile.config)
+        // A callback for a cancelled send can synchronously choose a different device.
+        if (generation != connectionGeneration) return
 
         if (type == ConnectionType.BLE) {
-            bleManager.connect(remoteDevice, generation, transportConfig)
+            bleManager.connect(remoteDevice, generation, profile.config)
             return
         }
 
@@ -376,7 +462,9 @@ class ScanViewModel @JvmOverloads constructor(
         }
     }
 
-    fun disconnectDevice() {
+    fun disconnectDevice() = disconnect("USER_DISCONNECT")
+
+    private fun disconnect(reason: String) {
         if (!hasActiveConnection() && pendingSends.isEmpty()) {
             if (connectionState.phase == ConnectionPhase.ERROR) {
                 connectionState = ConnectionUiState()
@@ -387,10 +475,10 @@ class ScanViewModel @JvmOverloads constructor(
         val oldType = connectionState.type
         connectionState = ConnectionUiState(ConnectionPhase.DISCONNECTING, oldAddress, oldType)
         connectionGeneration++
-        closeTransportResources(disconnectGatt = true)
-        failAllPending(SendFailureReason.DISCONNECTED, "Transport disconnected")
+        closeTransportResources(reason)
         markConnected(oldAddress, false)
         connectionState = ConnectionUiState()
+        failAllPending(SendFailureReason.DISCONNECTED, "Transport disconnected")
     }
 
     fun loadPairedDevices() {
@@ -487,14 +575,25 @@ class ScanViewModel @JvmOverloads constructor(
         return sendPayload(text, payload, onComplete)
     }
 
-    suspend fun repeatCommand(command: QuickCommand, settings: AppSettingsState) {
+    suspend fun repeatCommand(command: QuickCommand, settings: AppSettingsState) = coroutineScope {
+        if (repeatJob?.isActive == true) return@coroutineScope
+        val job = checkNotNull(coroutineContext[Job])
+        repeatJob = job
         val generation = connectionGeneration
-        while (generation == connectionGeneration && connectionState.phase == ConnectionPhase.CONNECTED) {
-            // Wait for both the interval and the write, so slow links can't build up a backlog.
-            val result = CompletableDeferred<SendResult>()
-            sendCommand(command.command, settings) { result.complete(it) }
-            delay(command.repeatIntervalMs)
-            if (result.await() is SendResult.Failed) return
+        try {
+            while (isActive && generation == connectionGeneration && connectedAddress != null) {
+                // Never queue a held command behind another write: it may outlive the press.
+                if (pendingSends.isNotEmpty()) {
+                    delay(command.repeatIntervalMs)
+                    continue
+                }
+                val result = CompletableDeferred<SendResult>()
+                sendCommand(command.command, settings) { result.complete(it) }
+                delay(command.repeatIntervalMs)
+                if (result.await() is SendResult.Failed) break
+            }
+        } finally {
+            if (repeatJob === job) repeatJob = null
         }
     }
 
@@ -507,6 +606,7 @@ class ScanViewModel @JvmOverloads constructor(
         payload: ByteArray,
         onComplete: (SendResult) -> Unit
     ): Long {
+        val generation = connectionGeneration
         val requestId = nextSendId.incrementAndGet()
         if (text.isBlank()) {
             dispatchImmediateResult(
@@ -529,6 +629,10 @@ class ScanViewModel @JvmOverloads constructor(
         }
 
         viewModelScope.launch(Dispatchers.Main.immediate) {
+            if (generation != connectionGeneration) {
+                onComplete(SendResult.Failed(requestId, SendFailureReason.DISCONNECTED, "Session changed"))
+                return@launch
+            }
             val current = connectionState
             if (current.type != null && current.address != null) {
                 LogData.appendLog(LogDirection.REQUEST, payload.toString(Charsets.UTF_8),
@@ -675,28 +779,32 @@ class ScanViewModel @JvmOverloads constructor(
         // On Android 12+ a paired device can be connected with CONNECT alone,
         // but cancelling discovery requires the separate SCAN permission.
         classicManager.connect(
-            device, generation, transportConfig.sppUuid,
+            device, generation, checkNotNull(session).config.sppUuid,
             cancelDiscovery = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || hasPermission
         )
     }
 
-    private fun beginConnection(address: String, type: ConnectionType): Long {
+    private fun beginConnection(
+        address: String, type: ConnectionType, detected: ConnectionType, config: TransportConfig
+    ): Long {
         val previousAddress = connectionState.address
         connectionGeneration++
-        closeTransportResources(disconnectGatt = true)
-        failAllPending(SendFailureReason.DISCONNECTED, "Superseded by a new connection")
+        closeTransportResources("SUPERSEDED")
         markConnected(previousAddress, false)
         connectionState = ConnectionUiState(ConnectionPhase.CONNECTING, address, type)
         val generation = connectionGeneration
+        session = TransportSession(generation, address, type, detected, config)
+        observeLink(generation, address, type)
         connectionTimeoutJob = viewModelScope.launch(Dispatchers.Main.immediate) {
             delay(CONNECTION_TIMEOUT_MS)
             if (generation == connectionGeneration && connectionState.phase != ConnectionPhase.CONNECTED) {
                 failConnection(
                     generation,
-                    TransportError(TransportErrorKind.CONNECTION_FAILED, "Connection timed out")
+                    TransportError(TransportErrorKind.SETUP_TIMEOUT, "Connection timed out")
                 )
             }
         }
+        failAllPending(SendFailureReason.DISCONNECTED, "Superseded by a new connection")
         return generation
     }
 
@@ -710,42 +818,67 @@ class ScanViewModel @JvmOverloads constructor(
                 "ERROR session=$generation ${error.kind}: ${error.message}" +
                     (error.cause?.let { "\n${it.stackTraceToString()}" } ?: ""), type, address)
         }
-        val bleTail = if (type == ConnectionType.BLE) bleManager.takeTail() else ""
-        val classicTail = if (type == ConnectionType.CLASSIC) classicManager.takeTail() else ""
-        if (address != null) {
-            if (bleTail.isNotEmpty()) LogData.appendLog(LogDirection.RECEIVED, bleTail, ConnectionType.BLE, address)
-            if (classicTail.isNotEmpty()) {
-                LogData.appendLog(LogDirection.RECEIVED, classicTail, ConnectionType.CLASSIC, address)
-            }
-        }
         connectionGeneration++
-        closeTransportResources(disconnectGatt = true)
+        val reason = when {
+            error.kind == TransportErrorKind.IO_ERROR -> "READ_ERROR"
+            error.kind == TransportErrorKind.ADAPTER_UNAVAILABLE -> "SYSTEM_BLUETOOTH_OFF"
+            else -> error.kind.name
+        }
+        closeTransportResources(reason, error.cause)
         val failureReason = when (error.kind) {
             TransportErrorKind.SECURITY_ERROR -> SendFailureReason.SECURITY_ERROR
             TransportErrorKind.WRITE_TIMEOUT -> SendFailureReason.TIMEOUT
             TransportErrorKind.WRITE_FAILED -> SendFailureReason.WRITE_FAILED
             else -> SendFailureReason.DISCONNECTED
         }
+        markConnected(address, false)
+        connectionState = ConnectionUiState(ConnectionPhase.ERROR, address, type, error)
         failAllPending(failureReason, error.message)
-        markConnected(address, false)
-        connectionState = ConnectionUiState(ConnectionPhase.ERROR, address, type, error)
     }
 
-    private fun disconnectWithError(error: TransportError) {
-        val address = connectionState.address
-        val type = connectionState.type
-        connectionGeneration++
-        closeTransportResources(disconnectGatt = true)
-        failAllPending(SendFailureReason.DISCONNECTED, error.message)
-        markConnected(address, false)
-        connectionState = ConnectionUiState(ConnectionPhase.ERROR, address, type, error)
+    private fun observeLink(generation: Long, address: String, type: ConnectionType) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (connectionGeneration != generation) return
+                when (intent.action) {
+                    BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                        val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                        if (state == BluetoothAdapter.STATE_OFF || state == BluetoothAdapter.STATE_TURNING_OFF) {
+                            failConnection(generation, TransportError(
+                                TransportErrorKind.ADAPTER_UNAVAILABLE, "SYSTEM_BLUETOOTH_OFF state=$state"
+                            ))
+                        }
+                    }
+                    BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
+                        if (intent.bluetoothDeviceExtra()?.address != address) return
+                        // ACL broadcasts have no socket ID. A delayed event must never close a new socket.
+                        LogData.appendLog(LogDirection.EVENT, "SYSTEM_ACL_DISCONNECTED session=$generation", type, address)
+                    }
+                }
+            }
+        }
+        app.registerReceiver(receiver, IntentFilter().apply {
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+        })
+        linkReceiver = receiver
     }
 
-    private fun closeTransportResources(disconnectGatt: Boolean) {
+    private fun closeTransportResources(reason: String, cause: Throwable? = null) {
+        repeatJob?.cancel()
+        repeatJob = null
+        linkReceiver?.let { app.unregisterReceiver(it) }
+        linkReceiver = null
+        session?.let { current ->
+            val tail = if (current.type == ConnectionType.BLE) bleManager.takeTail() else classicManager.takeTail()
+            if (tail.isNotEmpty()) LogData.appendLog(LogDirection.RECEIVED, tail, current.type, current.address)
+            LogData.appendLog(LogDirection.EVENT, current.summary(reason, cause), current.type, current.address)
+        }
         connectionTimeoutJob?.cancel()
         connectionTimeoutJob = null
-        bleManager.close(disconnectGatt)
+        bleManager.close(disconnectGatt = true)
         classicManager.close()
+        session = null
 
         pendingBondAddress = null
         pendingBondGeneration = 0L
@@ -755,11 +888,6 @@ class ScanViewModel @JvmOverloads constructor(
     private fun completeSend(pending: PendingSend, result: SendResult) {
         if (pendingSends.remove(pending.requestId) == null) return
         logSendFailure(result)
-        lastSendResult = result
-        runCatching { pending.onComplete(result) }
-    }
-
-    private fun finishUntracked(pending: PendingSend, result: SendResult) {
         lastSendResult = result
         runCatching { pending.onComplete(result) }
     }
@@ -785,10 +913,9 @@ class ScanViewModel @JvmOverloads constructor(
     private fun failAllPending(reason: SendFailureReason, message: String) {
         val pending = pendingSends.values.toList()
         pendingSends.clear()
+        pending.lastOrNull()?.let { lastSendResult = SendResult.Failed(it.requestId, reason, message) }
         pending.forEach { request ->
-            val result = SendResult.Failed(request.requestId, reason, message)
-            lastSendResult = result
-            runCatching { request.onComplete(result) }
+            runCatching { request.onComplete(SendResult.Failed(request.requestId, reason, message)) }
         }
     }
 
@@ -949,19 +1076,14 @@ class ScanViewModel @JvmOverloads constructor(
         bondReceiverRegistered = false
     }
 
-    private fun loadTransportConfig(): TransportConfig = TransportConfig(
-        bleServiceUuid = parseUuid(preferences.getString(KEY_BLE_SERVICE_UUID, null))
-            ?: DEFAULT_BLE_SERVICE_UUID,
-        bleCharacteristicUuid = parseUuid(preferences.getString(KEY_BLE_CHARACTERISTIC_UUID, null))
-            ?: DEFAULT_BLE_CHARACTERISTIC_UUID,
-        sppUuid = parseUuid(preferences.getString(KEY_SPP_UUID, null)) ?: DEFAULT_SPP_UUID
+    private fun loadTransportConfig(suffix: String = "", defaults: TransportConfig? = null) = TransportConfig(
+        parseTransportUuid(preferences.getString(KEY_BLE_SERVICE_UUID + suffix, null))
+            ?: defaults?.bleServiceUuid ?: DEFAULT_BLE_SERVICE_UUID,
+        parseTransportUuid(preferences.getString(KEY_BLE_CHARACTERISTIC_UUID + suffix, null))
+            ?: defaults?.bleCharacteristicUuid ?: DEFAULT_BLE_CHARACTERISTIC_UUID,
+        parseTransportUuid(preferences.getString(KEY_SPP_UUID + suffix, null))
+            ?: defaults?.sppUuid ?: STANDARD_SPP_UUID
     )
-
-    private fun parseUuid(text: String?): UUID? = try {
-        text?.trim()?.takeIf { it.isNotEmpty() }?.let(UUID::fromString)
-    } catch (_: IllegalArgumentException) {
-        null
-    }
 
     private fun Intent.bluetoothDeviceExtra(): BluetoothDevice? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -974,7 +1096,7 @@ class ScanViewModel @JvmOverloads constructor(
     override fun onCleared() {
         connectionGeneration++
         stopScanForClear()
-        closeTransportResources(disconnectGatt = true)
+        closeTransportResources("VIEW_MODEL_CLEARED")
         failAllPending(SendFailureReason.DISCONNECTED, "ViewModel cleared")
         unregisterClassicReceiver()
         unregisterBondReceiver()
@@ -1001,7 +1123,5 @@ class ScanViewModel @JvmOverloads constructor(
             UUID.fromString("0000FFE0-0000-1000-8000-00805F9B34FB")
         val DEFAULT_BLE_CHARACTERISTIC_UUID: UUID =
             UUID.fromString("0000FFE1-0000-1000-8000-00805F9B34FB")
-        val DEFAULT_SPP_UUID: UUID =
-            UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     }
 }

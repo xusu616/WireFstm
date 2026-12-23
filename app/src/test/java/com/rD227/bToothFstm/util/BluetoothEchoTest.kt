@@ -1,6 +1,14 @@
 package com.rD227.bToothFstm.util
 
 import android.Manifest
+import androidx.lifecycle.viewModelScope
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.launch
+import com.rD227.bToothFstm.data.toHex
+import com.rD227.bToothFstm.data.ConnectionMode
+import com.rD227.bToothFstm.data.AppSettingsState
+import com.rD227.bToothFstm.data.STANDARD_SPP_UUID
+import com.rD227.bToothFstm.data.UuidUpdateResult
 import android.app.Application
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
@@ -14,6 +22,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.longClick
+import android.content.ClipboardManager
 import androidx.compose.ui.geometry.Offset
 import kotlinx.coroutines.delay
 import androidx.lifecycle.ViewModelStore
@@ -62,6 +72,193 @@ class BluetoothEchoTest {
 
     @After
     fun tearDown() = fixture.close()
+
+    @Test
+    fun idleAndDuplicateConnect_leaveOneReaderWithoutHeartbeat() {
+        val socket = TestRfcommConnection()
+        fixture.connect(socket)
+        fixture.awaitConnected()
+        fixture.vm.connectDevice(BleDevice("same", ADDRESS, -30, deviceType = ConnectionType.CLASSIC))
+        shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.HOURS)
+        assertEquals(ConnectionPhase.CONNECTED, fixture.vm.connectionState.phase)
+        assertEquals(1, fixture.requestedUuids.size)
+        assertEquals(1, socket.inputLookups)
+        assertTrue(socket.writtenBytes().isEmpty())
+        socket.receive("OK".toByteArray())
+        await { LogData.logs.any { it.text == "OK" } }
+        fixture.vm.disconnectDevice()
+        val summary = LogData.logs.single { it.text.startsWith("DISCONNECT ") }.text
+        assertTrue(summary.contains("USER_DISCONNECT"))
+        assertTrue(summary.contains("rxBytes=2"))
+        assertTrue(summary.contains("txBytes=0"))
+        assertTrue(summary.contains("uuid=$STANDARD_SPP_UUID"))
+    }
+
+    @Test
+    fun repeatedHold_isSingleAndDoesNotCrossReconnect() {
+        val socket = TestRfcommConnection()
+        fixture.connect(socket)
+        fixture.awaitConnected()
+        val vm = fixture.vm
+        val main = shadowOf(Looper.getMainLooper())
+        repeat(2) {
+            vm.viewModelScope.launch { vm.repeatCommand(QuickCommand("go", "1"), AppSettingsState()) }
+        }
+        repeat(4) { index ->
+            if (index > 0) main.idleFor(100, TimeUnit.MILLISECONDS)
+            await { LogData.logs.count { it.direction == LogDirection.SENT } >= index + 1 }
+        }
+        assertEquals("1111", socket.writtenBytes().decodeToString())
+        vm.disconnectDevice()
+        val next = TestRfcommConnection()
+        fixture.connect(next)
+        fixture.awaitConnected()
+        main.idleFor(1, TimeUnit.MINUTES)
+        assertTrue(next.writtenBytes().isEmpty())
+    }
+
+    @Test
+    fun deviceSpecificUuidAndMode_overrideDiscoveryAndIgnoreUnrelatedChanges() {
+        val vm = fixture.vm
+        val custom = UUID.randomUUID()
+        assertTrue(vm.saveProfile(ADDRESS, ConnectionMode.SPP, ConnectionType.CLASSIC,
+            "bad", "bad", custom.toString()) is UuidUpdateResult.Success)
+        val persisted = ScanViewModel(fixture.app).profileFor(ADDRESS)
+        assertEquals(ConnectionMode.SPP, persisted.mode)
+        assertEquals(custom, persisted.config.sppUuid)
+        val socket = TestRfcommConnection()
+        fixture.connect(socket, ConnectionType.BLE)
+        fixture.awaitConnected()
+        assertEquals(custom, fixture.requestedUuids.single())
+        val other = "12:34:56:78:9A:BB"
+        assertEquals(ConnectionMode.AUTO, vm.profileFor(other).mode)
+        assertEquals(STANDARD_SPP_UUID, vm.profileFor(other).config.sppUuid)
+        vm.saveProfile(other, ConnectionMode.BLE, ConnectionType.CLASSIC, "", "", custom.toString())
+        val service = UUID.randomUUID().toString()
+        val characteristic = UUID.randomUUID().toString()
+        assertTrue(vm.saveProfile(ADDRESS, ConnectionMode.SPP, ConnectionType.BLE,
+            service, characteristic, "bad") is UuidUpdateResult.Success)
+        assertEquals(service, vm.profileFor(ADDRESS).config.bleServiceUuid.toString())
+        assertFalse(socket.closed)
+        vm.saveProfile(ADDRESS, ConnectionMode.SPP, ConnectionType.CLASSIC, "", "", STANDARD_SPP_UUID.toString())
+        assertTrue(socket.closed)
+        assertTrue(LogData.logs.any { it.text.contains("CONFIG_CHANGED") })
+        assertEquals(STANDARD_SPP_UUID, ScanViewModel(fixture.app).profileFor(ADDRESS).config.sppUuid)
+    }
+
+    @Test
+    fun stalledWrite_timesOutOnlyItsOwnSocket() {
+        val gate = CountDownLatch(1)
+        val first = TestRfcommConnection(flushGate = gate)
+        fixture.connect(first)
+        fixture.awaitConnected()
+        fixture.vm.sendPlainText("old", LineEnding.NONE)
+        await { first.writtenBytes().isNotEmpty() }
+        val main = shadowOf(Looper.getMainLooper())
+        main.idleFor(3, TimeUnit.SECONDS)
+        fixture.vm.disconnectDevice()
+        val second = TestRfcommConnection(flushGate = CountDownLatch(1))
+        fixture.connect(second)
+        fixture.awaitConnected()
+        fixture.vm.sendPlainText("new", LineEnding.NONE)
+        await { second.writtenBytes().isNotEmpty() }
+        gate.countDown()
+        main.idleFor(3, TimeUnit.SECONDS)
+        assertEquals(ConnectionPhase.CONNECTED, fixture.vm.connectionState.phase)
+        main.idleFor(3, TimeUnit.SECONDS)
+        assertEquals(TransportErrorKind.WRITE_TIMEOUT, fixture.vm.connectionState.error?.kind)
+        assertTrue(second.closed)
+        assertEquals("new", second.writtenBytes().decodeToString())
+        assertFalse(LogData.logs.any { it.direction == LogDirection.SENT })
+    }
+
+    @Test
+    fun forcedBle_usesGattAndIgnoresSppChanges() {
+        val vm = fixture.vm
+        val service = UUID.randomUUID().toString()
+        val characteristic = UUID.randomUUID().toString()
+        assertTrue(vm.saveProfile(ADDRESS, ConnectionMode.BLE, ConnectionType.BLE,
+            service, characteristic, "bad") is UuidUpdateResult.Success)
+        vm.connectDevice(BleDevice("dual", ADDRESS, -40, deviceType = ConnectionType.CLASSIC))
+        assertEquals(ConnectionType.BLE, vm.connectionType)
+        assertEquals(ConnectionPhase.CONNECTING, vm.connectionState.phase)
+        assertTrue(fixture.requestedUuids.isEmpty())
+        assertTrue(LogData.logs.any { it.text.contains("transport=BLE service=$service") })
+        vm.saveProfile(ADDRESS, ConnectionMode.BLE, ConnectionType.CLASSIC, "", "", UUID.randomUUID().toString())
+        assertEquals(ConnectionPhase.CONNECTING, vm.connectionState.phase)
+        vm.saveProfile(ADDRESS, ConnectionMode.BLE, ConnectionType.BLE, service, UUID.randomUUID().toString(), "")
+        assertEquals(ConnectionPhase.DISCONNECTED, vm.connectionState.phase)
+    }
+
+    @Test
+    fun localDiagnosticsOff_keepsTxAndRxAndNeverSendsVerificationBytes() {
+        val socket = TestRfcommConnection()
+        LogData.recordLocalLogs = false
+        try {
+            fixture.connect(socket)
+            fixture.awaitConnected()
+            fixture.vm.sendPlainText("1", LineEnding.NONE)
+            await { fixture.vm.lastSendResult is SendResult.Sent }
+            socket.receive("OK".toByteArray())
+            await { LogData.logs.any { it.direction == LogDirection.RECEIVED } }
+            assertEquals(listOf(LogDirection.SENT, LogDirection.RECEIVED), LogData.logs.map { it.direction })
+            assertEquals("1", socket.writtenBytes().decodeToString())
+        } finally {
+            LogData.recordLocalLogs = true
+        }
+    }
+
+    @Test
+    fun connectTimeout_closesBlockedSocketAndNamesReason() {
+        val blocked = TestRfcommConnection(connectGate = CountDownLatch(1))
+        fixture.connect(blocked)
+        await { blocked.connectStarted.count == 0L }
+        shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.SECONDS)
+        assertTrue(blocked.closed)
+        assertEquals(TransportErrorKind.SETUP_TIMEOUT, fixture.vm.connectionState.error?.kind)
+        assertTrue(LogData.logs.any { it.text.contains("reason=SETUP_TIMEOUT") })
+    }
+
+    @Test
+    fun releaseDuringBlockedSend_doesNotQueueHoldAndCallbackCanReconnect() {
+        val gate = CountDownLatch(1)
+        val first = TestRfcommConnection(flushGate = gate)
+        val next = TestRfcommConnection()
+        fixture.connect(first)
+        fixture.awaitConnected()
+        val vm = fixture.vm
+        vm.sendPlainText("old", LineEnding.NONE) { fixture.connect(next) }
+        await { first.writtenBytes().isNotEmpty() }
+        val hold = vm.viewModelScope.launch { vm.repeatCommand(QuickCommand("go", "1"), AppSettingsState()) }
+        shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+        hold.cancel()
+        assertFalse(LogData.logs.any { it.direction == LogDirection.REQUEST && it.text == "1" })
+        vm.disconnectDevice()
+        gate.countDown()
+        fixture.awaitConnected()
+        vm.sendPlainText("new", LineEnding.NONE)
+        await { vm.lastSendResult is SendResult.Sent }
+        assertEquals("new", next.writtenBytes().decodeToString())
+    }
+
+    @Test
+    fun readFailure_preservesOriginalExceptionAndSessionTotals() {
+        val failure = IOException("bt socket closed, read return: -1")
+        val socket = TestRfcommConnection(readFailure = failure)
+        fixture.connect(socket)
+        fixture.awaitConnected()
+        fixture.vm.sendPlainText("1", LineEnding.NONE)
+        await { fixture.vm.lastSendResult is SendResult.Sent }
+        socket.receive("OK\r\n".toByteArray())
+        socket.receive(byteArrayOf())
+        await { fixture.vm.connectionState.phase == ConnectionPhase.ERROR }
+        assertSame(failure, fixture.vm.connectionState.error?.cause)
+        val summary = LogData.logs.single { it.text.startsWith("DISCONNECT ") }.text
+        assertTrue(summary.contains("reason=READ_ERROR"))
+        assertTrue(summary.contains("txBytes=1 rxBytes=4"))
+        assertFalse(summary.contains("lastRx=-"))
+        assertTrue(LogData.logs.any { it.text.contains(failure.toString()) })
+    }
 
     @Test
     fun connected_isPublishedOnlyAfterConnectAndBothStreamsAreReady() {
@@ -116,13 +313,12 @@ class BluetoothEchoTest {
         val chunks = listOf("[STM".toByteArray(), "32] hello\r\n[STM32] READ\r\n".toByteArray(),
             byteArrayOf(0xE4.toByte()), byteArrayOf(0xB8.toByte(), 0xAD.toByte(), 0xFF.toByte(), 0))
         chunks.forEach(socket::receive)
-        await { LogData.logs.count { it.direction == LogDirection.RECEIVED } == chunks.size }
+        await { LogData.logs.lastOrNull()?.text?.endsWith('\u0000') == true }
         val rx = LogData.logs.filter { it.direction == LogDirection.RECEIVED }
         assertEquals("[STM32] hello\r\n[STM32] READ\r\n中\uFFFD\u0000", rx.joinToString("") { it.text })
-        assertEquals("", rx[2].text)
-        assertEquals("E4", rx[2].hex)
-        assertEquals("B8 AD FF 00", rx[3].hex)
-        assertTrue(formatLogEntry(rx[3], LogCRLFDisplay.CLEAN, hexMode = true).contains("HEX=B8 AD FF 00"))
+        assertEquals(listOf("[STM32] hello\r\n", "[STM32] READ\r\n", "中\uFFFD\u0000"), rx.map { it.text })
+        assertEquals(chunks.joinToString(" ") { it.toHex() }, rx.joinToString(" ") { it.hex!! })
+        assertEquals("E4 B8 AD FF 00", formatLogEntry(rx[2], LogCRLFDisplay.CLEAN, hexMode = true))
     }
 
     @Test
@@ -213,6 +409,41 @@ class QuickCommandTest {
     }
 
     @Test
+    fun controlToolbar_savesSppForSelectedBond() {
+        fixture.vm.stopScan()
+        val adapter = fixture.app.getSystemService(BluetoothManager::class.java).adapter
+        val device = adapter.getRemoteDevice(ADDRESS)
+        shadowOf(device).setType(BluetoothDevice.DEVICE_TYPE_LE)
+        shadowOf(adapter).setBondedDevices(setOf(device))
+        val vm = fixture.vm
+        val commands = CommandViewModel(fixture.app)
+        compose.setContent { CommandScreen(vm, commands) }
+        compose.onNodeWithContentDescription("连接方式与 UUID").performClick()
+        compose.onNodeWithText("经典蓝牙 SPP").performClick()
+        compose.onNodeWithText("保存方式和 SPP").performClick()
+        compose.runOnIdle {
+            assertEquals(ConnectionType.CLASSIC, vm.deviceChoices.single().deviceType)
+            assertEquals(ConnectionMode.SPP, vm.profileFor(ADDRESS).mode)
+        }
+    }
+
+    @Test
+    fun logLongPressCopiesOneAndSelectionCopiesInDisplayOrder() {
+        fixture.vm.stopScan()
+        LogData.clearLogs()
+        LogData.appendLog(LogDirection.RECEIVED, "A", ConnectionType.CLASSIC, ADDRESS)
+        LogData.appendLog(LogDirection.RECEIVED, "B", ConnectionType.CLASSIC, ADDRESS)
+        compose.setContent { LogScreen() }
+        val clipboard = fixture.app.getSystemService(ClipboardManager::class.java)
+        compose.onNodeWithText("A").performTouchInput { longClick() }
+        compose.runOnIdle { assertEquals("A", clipboard.primaryClip?.getItemAt(0)?.text.toString()) }
+        compose.onNodeWithText("B").performClick()
+        compose.onNodeWithText("A").performClick()
+        compose.onNodeWithContentDescription("复制所选消息").performClick()
+        compose.runOnIdle { assertEquals("A\nB", clipboard.primaryClip?.getItemAt(0)?.text.toString()) }
+    }
+
+    @Test
     fun customSendButtonAppearsWithTextAndClosesAfterSuccessfulWrite() {
         val socket = TestRfcommConnection()
         fixture.connect(socket)
@@ -259,7 +490,7 @@ class QuickCommandTest {
         compose.runOnIdle { showLogs.value = true }
         socket.receive("[STM32] hello\r\n".toByteArray())
         await { LogData.logs.any { it.direction == LogDirection.RECEIVED } }
-        compose.onNodeWithText("[STM32] hello\\r\\n", substring = true).assertExists()
+        compose.onNodeWithText("[STM32] hello").assertExists()
     }
 
     @Test
@@ -336,9 +567,9 @@ private class EchoFixture : AutoCloseable {
         vm.onPermissionResult(true)
     }
 
-    fun connect(socket: TestRfcommConnection) {
+    fun connect(socket: TestRfcommConnection, detected: ConnectionType = ConnectionType.CLASSIC) {
         synchronized(sockets) { sockets.addLast(socket) }
-        vm.connectDevice(BleDevice("software echo", ADDRESS, -40, deviceType = ConnectionType.CLASSIC))
+        vm.connectDevice(BleDevice("software echo", ADDRESS, -40, deviceType = detected))
     }
 
     fun awaitConnected() = await { vm.connectionState.phase == ConnectionPhase.CONNECTED }
@@ -353,6 +584,8 @@ private class EchoFixture : AutoCloseable {
 private class TestRfcommConnection(
     val connectGate: CountDownLatch = CountDownLatch(0),
     private val inputFailure: IOException? = null,
+    private val readFailure: IOException? = null,
+    private val flushGate: CountDownLatch? = null,
     private val flushFailure: IOException? = null
 ) : RfcommConnection {
     override val address = ADDRESS
@@ -370,7 +603,10 @@ private class TestRfcommConnection(
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             readStarted.countDown()
             val bytes = reads.take()
-            if (bytes.isEmpty()) return -1
+            if (bytes.isEmpty()) {
+                readFailure?.let { throw it }
+                return -1
+            }
             check(bytes.size <= length)
             bytes.copyInto(buffer, offset)
             return bytes.size
@@ -382,7 +618,10 @@ private class TestRfcommConnection(
             check(connected && !closed)
             written.write(bytes, offset, length)
         }
-        override fun flush() { flushFailure?.let { throw it } }
+        override fun flush() {
+            flushGate?.await(10, TimeUnit.SECONDS)
+            flushFailure?.let { throw it }
+        }
     }
     override val input: InputStream get() {
         inputLookups++

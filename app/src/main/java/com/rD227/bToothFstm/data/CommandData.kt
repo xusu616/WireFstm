@@ -21,9 +21,6 @@ data class CommandScreenUiState(
     val targetDevice: ScanData.BleDevice?,
     val pairedDevices: List<ScanData.BleDevice>,
     val customInput: String,
-    val bleServiceUuid: String,
-    val bleCharUuid: String,
-    val sppUuid: String,
     val quickCommands: List<QuickCommand>,
     val checksumEnabled: Boolean = false,
     val autoChecksum: Boolean = checksumEnabled
@@ -36,7 +33,7 @@ data class CommandScreenActions(
     val onConnect: (ScanData.BleDevice) -> Unit,
     val onDisconnect: () -> Unit,
     val onLoadPairedDevices: () -> Unit,
-    val onUuidChange: (String, String, String) -> UuidUpdateResult,
+    val onConfigure: (ScanData.BleDevice?) -> Unit,
     val onAddCommand: (QuickCommand) -> Unit,
     val onUpdateCommand: (Int, QuickCommand) -> Unit,
     val onDeleteCommand: (Int) -> Unit,
